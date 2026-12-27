@@ -9,34 +9,40 @@ extern service Mac {
     fn resize_live() = "bleed_resize_live"
 }
 
+/// The bold, italic and bold italic of `ui.FACE_MONO`.
+const FACES: [str; 3] = [".AppleSystemUIFontMonospaced-Bold", ".AppleSystemUIFontMonospaced-RegularItalic", ".AppleSystemUIFontMonospaced-BoldItalic"]
+
 /// What `bleed auto` types, erases and pastes on its own, one step per beat.
 priv fn beat(mut s: State, n: u64, now: u64) -> bool {
-    let typing = "Hallo Blood. Jeder Anschlag landet weich, auch über den Umbruch hinweg: grüne Äpfel, süße Öle, ein 🙂 und noch ein paar Wörter mehr, damit es drei Zeilen werden."
-    let block = "\nEingefügt als Block:\n- eins\n- zwei\n- drei\n"
-    let step = n % 300
-    if step < 160 {
+    let typing = "# Blood tippt weich\n\nJeder **Anschlag** landet *sanft*, auch `im Code` und über den Umbruch hinweg: grüne Äpfel 🙂.\n\n## Liste\n- [x] tippen\n- [ ] sichern\n\n### Zitat\n> Siehe [Metalterm](https://github.com/pioner92/metalterm).\n\n"
+    let block = "```sh\nblood build -o bleed   # **kein** Markdown\n```\n1. ~~gestern~~ ***heute***\n"
+    let last = std.text.str_width(typing) + 10
+    if n < last {
         let i: u64 = 0
         let p: u64 = 0
         while p < typing.len() {
             let next = std.text.next_grapheme(typing, p)
-            if i == step { s.apply(.Insert(typing[p..next].clone()), now) }
+            if i == n { s.apply(.Insert(typing[p..next].clone()), now) }
             p = next
             i += 1
         }
-    } else if step < 200 {
+        return true
+    }
+    let step = n - last
+    if step < 40 {
         s.apply(.Delete { unit: .Grapheme, right: false }, now)
-    } else if step == 210 {
-        s.apply(.Paste(block), now)
-    } else if step == 230 || step == 235 || step == 240 {
-        s.apply(.Vertical { rows: 1, down: false, extend: true }, now)
-    } else if step == 250 {
-        s.apply(.Delete { unit: .Grapheme, right: false }, now)
-    } else if step == 260 {
+    } else if step == 45 || step == 85 {
         s.apply(.Undo, now)
-    } else if step == 270 {
+    } else if step == 55 {
+        s.apply(.Paste(block), now)
+    } else if step == 65 || step == 70 || step == 75 {
+        s.apply(.Vertical { rows: 1, down: false, extend: true }, now)
+    } else if step == 80 {
+        s.apply(.Delete { unit: .Grapheme, right: false }, now)
+    } else if step == 90 {
         s.apply(.Vertical { rows: 1000, down: true, extend: false }, now)
     }
-    n < 330
+    step < 130
 }
 
 priv fn update(host: u64, mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { ui.WindowHost } {
@@ -78,6 +84,12 @@ pub fn main() -> u8 {
                 host = r.window_handle(ui.app.MAIN)
                 let _ = r.with_window(ui.app.MAIN) { sh =>
                     cell = sh.measure_text("MMMMMMMMMM", FONT_PT, ui.FACE_MONO, "") / 10.0
+                    let same = true
+                    for i in 0..FACES.len {
+                        let face = FACE_BOLD + i.to_u8()
+                        same = same && sh.font(face, FACES[i], 0) && (sh.measure_text("MMMMMMMMMM", FONT_PT, face, "") / 10.0 - cell).abs() < 0.001
+                    }
+                    s.faces = same
                     let _ = sh.set_cursor(.Text)
                 }
                 let _ = r.send(mut s, ui.app.MAIN, if auto { .Beat(0) } else { .Release }) { mut s, move m, mut c =>

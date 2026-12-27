@@ -47,6 +47,41 @@ test "typing replaces the selection" {
     assert ed.doc.text() == "eins x" && ed.sel == at(6)
 }
 
+test "up and down keep their place across headings" {
+    let ed = bleed.Editor.new("# abcdefgh\n0123456789abcdef\n## abcdefgh", 40)
+    ed.apply(.Place { at: 6, extend: false }, 0)
+    let at: Vec<u64> = []
+    for _i in 0..2 {
+        ed.apply(.Vertical { rows: 1, down: true, extend: false }, 0)
+        at.push(ed.sel.caret)
+    }
+    for _i in 0..2 {
+        ed.apply(.Vertical { rows: 1, down: false, extend: false }, 0)
+        at.push(ed.sel.caret)
+    }
+    // 6 cells of the title are 7.8 ordinary ones and 6.6 of the second heading.
+    assert at == [19, 35, 19, 6]
+}
+
+test "a line becomes a heading and an ordinary one again" {
+    let ed = bleed.Editor.new("wort wort wort\n\nwort wort wort", 15)
+    write(mut ed, "#")
+    assert ed.layout.rows.len() == 3
+    write(mut ed, " ")
+    assert ed.layout.rows.len() == 4 && ed.layout.rows[1].zoom > 1.2 && ed.layout.rows[2].zoom == 1.0
+    back(mut ed, 1)
+    assert ed.layout.rows.len() == 3 && ed.layout.rows[0].zoom == 1.0
+    // As code it is no heading, whatever is typed above it.
+    write(mut ed, " ")
+    ed.apply(.Place { at: 0, extend: false }, 0)
+    write(mut ed, "\n")
+    ed.apply(.Place { at: 0, extend: false }, 0)
+    write(mut ed, "```")
+    assert ed.layout.rows.len() == 5 && ed.layout.rows[1].zoom == 1.0
+    back(mut ed, 1)
+    assert ed.layout.rows.len() == 5 && ed.layout.rows[1].zoom > 1.2
+}
+
 test "up and down follow wrapped rows and remember the column" {
     let ed = typed("eins zwei drei\nab\nvier fuenf", 9)
     // Rows: "eins zwei ", "drei", "ab", "vier ", "fuenf".
@@ -187,4 +222,91 @@ test "redo only brings back what was undone" {
     assert ed.doc.text() == "ab"
     for _i in 0..2 { ed.apply(.Redo, 0) }
     assert ed.doc.text() == "abc"
+}
+
+/// The looks of each row's line.
+priv fn looks(ed: bleed.Editor) -> Vec<Vec<bleed.Span>> {
+    let out: Vec<Vec<bleed.Span>> = []
+    for i in 0..ed.layout.rows.len() { out.push(ed.marks(i)) }
+    out
+}
+
+priv fn look(ed: bleed.Editor, what: str) -> bleed.Look {
+    let at = std.text.find(ed.doc.text(), what) ?? 0
+    for s in ed.marks(ed.layout.row_of(at)) { if s.start <= at && at < s.end { return s.look } }
+    bleed.Look {}
+}
+
+test "a fence typed, closed or broken above a line changes its look" {
+    let ed = bleed.Editor.new("a\n\nb\n\n**fett**", 40)
+    let bold = bleed.Look { bold: true }
+    let code = bleed.Look { code: true }
+    assert look(ed, "fett") == bold
+    ed.apply(.Place { at: 2, extend: false }, 0)
+    write(mut ed, "``")
+    assert look(ed, "fett") == bold
+    write(mut ed, "`")
+    assert look(ed, "fett") == code && look(ed, "a") == bleed.Look {}
+    // "b" becomes the closing fence, then an ordinary line of the block again.
+    ed.apply(.SelectWord(6), 0)
+    assert ed.selected() == "b"
+    write(mut ed, "```")
+    assert look(ed, "fett") == bold
+    back(mut ed, 1)
+    assert look(ed, "fett") == code
+    // Joined with the line above, the opening fence is none.
+    ed.apply(.Place { at: 2, extend: false }, 0)
+    back(mut ed, 1)
+    assert ed.doc.text() == "a```\n``\n\n**fett**" && look(ed, "fett") == bold
+    ed.apply(.Undo, 0)
+    assert look(ed, "fett") == code
+}
+
+test "typing in and below a code block leaves it alone" {
+    let ed = bleed.Editor.new("```c\n*a*\n```\n*b*", 40)
+    assert look(ed, "```c") == bleed.Look { ink: .Pale, code: true }
+    ed.apply(.Place { at: 8, extend: false }, 0)
+    write(mut ed, "ccc")
+    assert look(ed, "*a*") == bleed.Look { code: true } && look(ed, "b") == bleed.Look { italic: true }
+    ed.apply(.Vertical { rows: 9, down: true, extend: false }, 0)
+    write(mut ed, " d")
+    assert look(ed, "ccc") == bleed.Look { code: true } && look(ed, "b") == bleed.Look { italic: true }
+}
+
+test "a line moved out of a list item ends the code block in it, and moved back does not" {
+    let ed = bleed.Editor.new("- ```\n  a\n  b\n  **c**\n  d", 40)
+    ed.apply(.Place { at: 12, extend: false }, 0)
+    back(mut ed, 2)
+    assert ed.doc.text() == "- ```\n  a\nb\n  **c**\n  d" && look(ed, "c**") == bleed.Look { bold: true }
+    write(mut ed, "  ")
+    assert look(ed, "c**") == bleed.Look { code: true }
+}
+
+test "random edits look the same as the text opened afresh" (seed: u64) {
+    let ed = bleed.Editor.new("# a\n```\n**b**\n```\n- c *d*\n\n  ~~~~\ne\n- ```\n  f\n# g h i j k\n", 9)
+    let pieces = ["`", "```\n", "\n", "~~~~", "**", "# a b ", "- ", "\n```", "x\n~~~~\n## y", " "]
+    let bits = seed * 7919 + 13
+    for _i in 0..300u64 {
+        bits = (bits * 48271 + 11) % 2147483647
+        let len = ed.doc.len()
+        ed.apply(.Place { at: bits % (len + 1), extend: false }, 0)
+        match bits / 97 % 6 {
+            0 | 1 | 2 => ed.apply(.Insert(pieces[bits / 7 % 10].clone()), 0)
+            3 => ed.apply(.Delete { unit: .Grapheme, right: true }, 0)
+            4 => {
+                ed.apply(.Place { at: std.num.min(ed.sel.caret + bits / 11 % 12, len), extend: true }, 0)
+                ed.apply(.Delete { unit: .Grapheme, right: true }, 0)
+            }
+            _ => ed.apply(.Undo, 0)
+        }
+        let fresh = bleed.Editor.new(ed.doc.text().to_owned(), 9)
+        assert ed.layout.rows == fresh.layout.rows && looks(ed) == looks(fresh)
+    }
+}
+
+test "an erased letter keeps its look while it falls apart" {
+    let ed = typed("**ab** `c`", 40)
+    ed.apply(.Place { at: 4, extend: false }, 0)
+    back(mut ed, 1)
+    assert ed.fx.bursts[0].text == "b" && ed.fx.bursts[0].look == bleed.Look { bold: true }
 }

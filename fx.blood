@@ -22,7 +22,7 @@ const MAX_BURSTS: u64 = 32
 pub struct Rise { pub span: ui.doc.ByteSpan, pub born: u64 }
 
 /// An erased cluster falling apart where it stood.
-pub struct Burst { pub text: str, pub at: Spot, pub born: u64 }
+pub struct Burst { pub text: str, pub at: Spot, pub look: Look, pub zoom: f32, pub born: u64 }
 
 /// One piece of a burst, in points from the top left of the erased cluster.
 @derive(Copy)
@@ -38,7 +38,7 @@ pub struct Fx {
     pub rises: Vec<Rise> = []
     pub bursts: Vec<Burst> = []
     pub caret_row: Ease = Ease {}
-    pub caret_col: Ease = Ease {}
+    pub caret_x: Ease = Ease {}
 }
 
 pub fn secs(now: u64, since: u64) -> f32 { if now <= since { 0.0 } else { (now - since).to_f32() / 1000000000.0 } }
@@ -108,7 +108,7 @@ pub fn Ease.aim(mut e: Ease, to: f32, now: u64, still: bool) {
 pub fn Fx.moving(f: Fx, now: u64) -> bool {
     for r in f.rises { if secs(now, r.born) < RISE_S { return true } }
     for b in f.bursts { if secs(now, b.born) < BURST_S { return true } }
-    f.caret_row.moving(now) || f.caret_col.moving(now)
+    f.caret_row.moving(now) || f.caret_x.moving(now)
 }
 
 /// Keeps moving clusters on their bytes across one splice and forgets what has landed.
@@ -125,8 +125,8 @@ fn Fx.add_rise(mut f: Fx, span: ui.doc.ByteSpan, now: u64) {
     if !f.still && span.len() > 0 { f.rises.push(Rise { span, born: now }) }
 }
 
-fn Fx.add_burst(mut f: Fx, move text: str, at: Spot, now: u64) {
+fn Fx.add_burst(mut f: Fx, move text: str, at: Spot, look: Look, zoom: f32, now: u64) {
     if f.still { return }
     if f.bursts.len() == MAX_BURSTS { f.bursts.drop_front(1) }
-    f.bursts.push(Burst { text: move text, at, born: now })
+    f.bursts.push(Burst { text: move text, at, look, zoom, born: now })
 }

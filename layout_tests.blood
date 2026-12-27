@@ -19,18 +19,18 @@ test "words move down whole, long words break, spaces hang" {
 test "columns count cells" {
     let text = "ä🙂日b"
     let l = bleed.Layout.new(text, 20)
-    assert l.spot(text, text.len()) == bleed.Spot { row: 0, col: 6 }
+    assert l.spot(text, text.len()) == bleed.Spot { row: 0, x: 6.0 }
     assert shown("日本日本", 5) == ["日本", "日本"]
 }
 
 test "every caret offset survives the way to a spot and back" {
-    let text = "Grüße an alle 🙂 und ein sehrlangeswort👩‍👩‍👧 dazu\n\nzweite Zeile  mit Lücken \n"
+    let text = "Grüße an alle 🙂 und ein sehrlangeswort👩‍👩‍👧 dazu\n\nzweite Zeile  mit Lücken \n# Große Überschrift 🙂 hier\n### drei\n```\n# eins\n```\n## zwei"
     for cols in 3..24u64 {
         let l = bleed.Layout.new(text, cols)
         let at: u64 = 0
         loop {
             let s = l.spot(text, at)
-            assert l.offset(text, s.row, s.col.to_f32()) == at
+            assert l.offset(text, s.row, s.x) == at
             if at == text.len() { break }
             at = std.text.next_grapheme(text, at)
         }
@@ -50,4 +50,35 @@ test "following random edits equals wrapping afresh" (seed: u64) {
         if doc.apply(doc.rev(), edit) is .Some(d) { l.edit(doc.text(), d) }
         assert l.rows == bleed.Layout.new(doc.text(), 9).rows
     }
+}
+
+priv fn zooms(text: str) -> Vec<u64> { bleed.Layout.new(text, 40).rows.map { r => (r.zoom * 100.0 + 0.5).to_u64() } }
+
+test "headings are larger, by level" {
+    assert zooms("# a\n## a\n### a\n#### a\n###### a\na\n   # a\n#") == [130, 118, 108, 100, 100, 100, 130, 130]
+    assert zooms("#a\n    # a\n> # a\n- # a\n####### a") == [100, 100, 100, 100, 100]
+    assert zooms("```\n# a\n```\n# a\n~~~\n# a") == [100, 100, 100, 130, 100, 100]
+}
+
+test "a larger line wraps earlier, on all its rows" {
+    // 13 cells hold 9 at 1.3 times the size.
+    assert shown("x aaa bbb ccc", 13) == ["x aaa bbb ccc"]
+    assert shown("# aaa bbb ccc", 13) == ["# aaa bbb ", "ccc"]
+    assert zooms("# ${"wort ".repeat(12)}\nb") == [130, 130, 130, 100]
+}
+
+test "places across a row are in ordinary cells" {
+    let text = "# abcd\nabcd"
+    let l = bleed.Layout.new(text, 40)
+    assert (l.spot(text, 6).x - 6.0 * 21.5 / 16.5).abs() < 0.001 && l.spot(text, 11).x == 4.0
+    assert l.offset(text, 0, 5.3) == 4 && l.offset(text, 1, 3.3) == 10
+}
+
+test "a new code block standing where an erased one stood is not taken for it" {
+    let ed = bleed.Editor.new("abcdefgh\n```\nx\n# Tite\n```sh\nd", 60)
+    ed.apply(.Place { at: 0, extend: false }, 0)
+    ed.apply(.Place { at: 13, extend: true }, 0)
+    ed.apply(.Delete { unit: .Grapheme, right: true }, 0)
+    assert ed.doc.text() == "x\n# Tite\n```sh\nd"
+    assert ed.layout.rows == bleed.Layout.new(ed.doc.text(), 60).rows
 }

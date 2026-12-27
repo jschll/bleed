@@ -1,0 +1,338 @@
+/// Expected looks follow from CommonMark 0.31 (section numbers in brackets) and GitHub's extensions.
+namespace bleed.mark_tests
+
+const TICKS: bleed.Fence = bleed.Fence { byte: '`', len: 3, indent: 0 }
+
+/// `m` markup, `b` bold, `i` italic, `x` both, `s` struck, `c` code and `M` its markup, `a` accent,
+/// `l` link, `d` dimmed. `C`, `L` and `D` are bold or italic as well.
+priv fn letter(k: bleed.Look) -> str {
+    let set = k.bold || k.italic
+    match k.ink {
+        .Pale => if k.code { "M" } else { "m" }
+        .Accent => "a"
+        .Link => if set { "L" } else { "l" }
+        .Dim => if set { "D" } else { "d" }
+        .Body => if k.code { if set { "C" } else { "c" } } else if k.strike { "s" } else if k.bold && k.italic { "x" } else if k.bold { "b" } else if k.italic { "i" } else { "." }
+    }
+}
+
+/// One letter per character of `line`.
+priv fn looks(line: str, inside: Option<bleed.Fence>) -> str {
+    let out = ""
+    let at: u64 = 0
+    for s in bleed.marks(line, inside) {
+        assert s.start == at && s.end > at
+        for i in s.start..s.end { if line.is_char_boundary(i) { out.push(letter(s.look)) } }
+        at = s.end
+    }
+    assert at == line.len()
+    out
+}
+
+/// `want` is a list of lines, each followed by its looks.
+priv fn check(want: Vec<str>) {
+    let i: u64 = 0
+    while i < want.len() {
+        let got = looks(want[i], .None)
+        if got != want[i + 1] { let _ = dbg("${want[i]} is $got, not ${want[i + 1]}") }
+        assert got == want[i + 1]
+        i += 2
+    }
+}
+
+test "headings (4.2)" {
+    check([
+        "# Titel"
+        "mbbbbbb"
+        "###### x"
+        "mmmmmmbb"
+        "####### x"
+        "........."
+        "#hashtag"
+        "........"
+        "#"
+        "m"
+        "   # x"
+        "...mbb"
+        "    # x"
+        "......."
+        "## a ##  "
+        "mmbbbmm.."
+        "# a#"
+        "mbbb"
+        "# a *b* **c**"
+        "mbbbmxmbmmbmm"
+    ])
+}
+
+test "emphasis (6.2)" {
+    check([
+        "ein **fettes** Wort"
+        "....mmbbbbbbmm....."
+        "*a* _b_ __c__"
+        "mim.mim.mmbmm"
+        "***beides***"
+        "mmmxxxxxxmmm"
+        "***a** b*"
+        "mmmxmmiim"
+        "**a*"
+        ".mim"
+        "*a**"
+        "mim."
+        "*foo**bar*"
+        "miiiiiiiim"
+        "foo***bar***baz"
+        "...mmmxxxmmm..."
+        "*(**foo**)*"
+        "mimmxxxmmim"
+        "a * b * c, ** d**"
+        "................."
+        "a*\"foo\"*"
+        "........"
+    ])
+}
+
+test "underscores inside words stay (6.2)" {
+    check([
+        "snake_case_name"
+        "..............."
+        "snake*case*name"
+        ".....miiiim...."
+        "_foo_bar"
+        "........"
+        "foo-_(bar)_"
+        "....miiiiim"
+        "пристаням_стремятся_"
+        "...................."
+    ])
+}
+
+test "marks beyond ASCII count as punctuation and spaces (2.1)" {
+    check([
+        "**„fett“** und"
+        "mmbbbbbbmm...."
+        "**„fett“**und"
+        "............."
+        "*\u{a0}a*"
+        "...."
+        "*\u{3000}a*"
+        "...."
+    ])
+}
+
+test "markup stays upright and light inside what it marks" {
+    let upright = bleed.Look { ink: .Pale }
+    assert bleed.marks("**_a_**", .None).map({ s => s.look }) == [upright, bleed.Look { bold: true, italic: true }, upright]
+}
+
+test "strikethrough takes two tildes" {
+    check([
+        "~~weg~~ ~da~ ~~~a~~~"
+        "mmsssmm............."
+        "**a ~~b~~**"
+        "mmbbmmsmmmm"
+    ])
+}
+
+test "backslashes (2.4)" {
+    check([
+        "\\*a\\*"
+        "m..m."
+        "\\\\*a*"
+        "m.mim"
+        "a\\b"
+        "..."
+        "**a\\**"
+        ".mimim"
+        "\\`a`"
+        "m..."
+        "\\![a](u)"
+        "m.mlmmmm"
+    ])
+}
+
+test "code spans (6.1)" {
+    check([
+        "a `b` c"
+        "..McM.."
+        "``a ` b`` c"
+        "MMcccccMM.."
+        "`a, `a``"
+        "McccM..."
+        "`a``"
+        "...."
+        "*a`*`"
+        "..McM"
+        "`a\\`b`"
+        "MccM.."
+        "**`a`**"
+        "mmMCMmm"
+    ])
+}
+
+test "links (6.3, 6.4)" {
+    check([
+        "[a b](u)"
+        "mlllmmmm"
+        "[a](<b c> \"t\") x"
+        "mlmmmmmmmmmmmm.."
+        "[a](b(c)d) e"
+        "mlmmmmmmmm.."
+        "[a](b c) [a](b [a]"
+        ".................."
+        "[a](b( )"
+        "........"
+        "[a] (u)"
+        "......."
+        "*[a*](u)"
+        ".mllmmmm"
+        "[*a*](u)"
+        "mmLmmmmm"
+        "**[a](u)**"
+        "mmmLmmmmmm"
+        "[a [b](u)](v)"
+        "...mlmmmm...."
+        "![a](u)"
+        "mmlmmmm"
+        "[![a](u)](v)"
+        "mmmlmmmmmmmm"
+        "`[a`](u)"
+        "MccM...."
+        "[a`](u)`"
+        "..MccccM"
+    ])
+}
+
+test "urls (6.5, GitHub 6.9)" {
+    check([
+        "<https://a.b/c_d_e>"
+        "mlllllllllllllllllm"
+        "<mailto:a@b> <a b>"
+        "mllllllllllm......"
+        "https://a.b/c_d_e."
+        "lllllllllllllllll."
+        "(https://a.b)"
+        ".lllllllllll."
+        "https://a.b/(c) x"
+        "lllllllllllllll.."
+        "https://a.b/(c))) x"
+        "lllllllllllllll...."
+        "**https://a.b**"
+        "mmLLLLLLLLLLLmm"
+        "xhttps://a.b https://"
+        "....................."
+        "[https://a.b](https://a.b)"
+        "mlllllllllllmmmmmmmmmmmmmm"
+        "[zu https://a.b](u)"
+        "mllllllllllllllmmmm"
+    ])
+}
+
+test "list markers and tasks (5.2)" {
+    check([
+        "- a"
+        "a.."
+        "  * a"
+        "..a.."
+        "12) a"
+        "aaa.."
+        "1. - a"
+        "aa.a.."
+        "-a 1.a"
+        "......"
+        "1234567890. a"
+        "............."
+        "- # a"
+        "a.mbb"
+        "-    # a"
+        "a....mbb"
+        "- [ ] offen"
+        "a.aaa......"
+        "- [x] ja *so*"
+        "a.aaaddddmDDm"
+        "- [x]a"
+        "a....."
+        "[x] a"
+        "....."
+    ])
+}
+
+test "quotes (5.1)" {
+    check([
+        "> a **b**"
+        "m.ddmmDmm"
+        ">> a"
+        "mm.d"
+        "> - # a"
+        "m.a.mDD"
+        "    > a"
+        "......."
+        ">     # a"
+        "m.....ddd"
+    ])
+}
+
+test "thematic breaks (4.1)" {
+    check([
+        "---"
+        "mmm"
+        " * * *"
+        ".mmmmm"
+        "- ___"
+        "a.mmm"
+        "--"
+        ".."
+        "---a"
+        "...."
+        "    ---"
+        "......."
+    ])
+}
+
+test "code fences (4.5)" {
+    check([
+        "```rust"
+        "MMMMMMM"
+        "- ~~~"
+        "a.MMM"
+        "``` a`b"
+        "......."
+        "``"
+        ".."
+        "> ```"
+        "m.ddd"
+    ])
+    assert looks("# **a** `b`", .Some(TICKS)) == "ccccccccccc"
+    assert looks("```  ", .Some(TICKS)) == "MMMMM"
+    assert looks("   `````", .Some(TICKS)) == "MMMMMMMM"
+    for line in ["``", "~~~", "``` x", "    ```", "- ```"] { assert !looks(line, .Some(TICKS)).contains("M") }
+}
+
+priv fn cut(text: str) -> Vec<str> { bleed.blocks(text).map { b => text[b.start..std.num.min(b.end, text.len())].clone() } }
+
+test "a code block reaches from fence to fence, or to the end (4.5)" {
+    assert cut("a\n```\n# b\n\n```\nc\n~~~\n```\n~~~~") == ["```\n# b\n\n```", "~~~\n```\n~~~~"]
+    assert cut("```\n    ```\n``\n```") == ["```\n    ```\n``\n```"]
+    assert cut("- a\n  - ```\n    b\n    ```\nc") == ["  - ```\n    b\n    ```"]
+    assert cut("a\n````\nb\n```\n") == ["````\nb\n```\n"]
+    assert cut("``` a`\nb").is_empty()
+}
+
+test "a code block ends with the list item it is in (5.2)" {
+    assert cut("- ```\n  a\n\n  b\nc") == ["- ```\n  a\n\n  b"]
+    assert cut("- a\n\n    ```\n    b\nc\n```\nd") == ["    ```\n    b", "```\nd"]
+    assert cut("- ```\n```\na") == ["- ```", "```\na"]
+}
+
+test "a tab behind a list marker reaches to the next tab stop (2.2)" {
+    for marker in ["-", "1."] {
+        assert cut("$marker\t```\n\tcode\n\t```\n# after") == ["$marker\t```\n\tcode\n\t```"]
+    }
+}
+
+@budget(max_steps: 20_000_000)
+priv fn styled(line: str) -> u64 { bleed.marks(line, .None).len() }
+
+test "a url with very many brackets costs no more than its length" {
+    assert styled("https://a${")".repeat(50_000)}") == 2
+}

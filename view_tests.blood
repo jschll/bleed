@@ -29,6 +29,31 @@ priv fn frame(mut rig: Rig, ms: u64) -> bool {
 
 priv fn key(mut rig: Rig, key: ui.KeyIn, mods: ui.Mods) { input(mut rig, .Key { key, mods }) }
 
+/// A run of text as the host gets it, places and sizes in points.
+@derive(Eq)
+priv struct Drawn { text: str, x: f32, y: f32, size: f32, face: u8, rgb: u32 }
+
+priv fn drawn(rig: Rig) -> Vec<Drawn> {
+    let fb = ui.engine.FrameBuffers.new()
+    let decl = rig.scene.slab.v.decl
+    ui.engine.encode_gpu(decl, rig.scene.slab.shown, .Dark, mut fb)
+    let out: Vec<Drawn> = []
+    for r in fb.runs {
+        let at = r.byte_off.to_u64()
+        let place = std.simd.f32x4.to_array(r.rect)
+        let text = std.text.from_utf8_slice(decl.bytes.view_of()[at..at + r.byte_len.to_u64()]) ?? "?"
+        out.push(Drawn { text: move text, x: place[0], y: place[1], size: r.size_milli.to_f32() / 16.0, face: r.face, rgb: (r.rgba[0].to_u32() << 16) | (r.rgba[1].to_u32() << 8) | r.rgba[2].to_u32() })
+    }
+    out
+}
+
+/// How wide the filled rectangles are.
+priv fn widths(rig: Rig) -> Vec<f32> {
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(rig.scene.slab.v.decl, rig.scene.slab.shown, .Dark, mut fb)
+    fb.quads.map { q => std.simd.f32x4.to_array(q.rect)[2] }
+}
+
 test "keys reach the document" {
     let rig = open("")
     input(mut rig, .Commit { text: "ü" })
@@ -117,10 +142,38 @@ test "only rising clusters and foreign glyphs leave the plain run" {
     ed.apply(.Place { at: 1, extend: false }, now)
     ed.apply(.Insert("ü"), now)
     let row = ed.layout.rows[0]
-    let cut = bleed.pieces(ed, row, now + 10 * MS)
+    let cut = bleed.pieces(ed, row, ed.marks(0), now + 10 * MS)
     assert cut.map({ p => ed.doc.text()[p.start..p.end].clone() }) == ["a", "ü", "b ", "🙂", " cd"]
     assert cut[1].born == now && cut[3].cells == 2
-    assert bleed.pieces(ed, row, now + 200 * MS).len() == 3
+    assert bleed.pieces(ed, row, ed.marks(0), now + 200 * MS).len() == 3
+}
+
+test "a look goes on where a line wraps" {
+    let ed = bleed.Editor.new("ein **fetter Text** da\n**x", 12)
+    let shown: Vec<str> = []
+    for i in 0..ed.layout.rows.len() {
+        for p in bleed.pieces(ed, ed.layout.rows[i], ed.marks(i), 0) {
+            shown.push("$i ${ed.doc.text()[p.start..p.end]}${if p.look.bold { " bold" } else { "" }}")
+        }
+    }
+    assert shown == ["0 ein ", "0 **", "0 fetter  bold", "1 Text bold", "1 **", "1  da", "2 **x"]
+}
+
+/// The rectangles in a window that shows the end of `text`, without the one each run of text has.
+priv fn quads(text: str) -> u64 {
+    let rig = open(text)
+    key(mut rig, .Down, ui.Mods { cmd: true })
+    let _ = frame(mut rig, 1000)
+    rig.shell.quads - rig.shell.runs
+}
+
+test "a code block from above the window has one panel, code and struck text one bar" {
+    let plain = quads("a\n\n\n\n\n\n\nb c d")
+    // Each counts twice: its container and itself.
+    assert quads("```\n\n\n\n\n\n\nb `c` d") == plain + 2
+    assert quads("```\n```\n\n\n\n\n\nb c d") == plain
+    assert quads("a\n\n\n\n\n\n\nb `c` d") == plain + 2
+    assert quads("a\n\n\n\n\n\n\n~~b *c* d~~") == plain + 2
 }
 
 priv fn bars(mut rig: Rig, anchor: u64, caret: u64) -> u64 {
@@ -176,4 +229,111 @@ test "spaces past the edge do not push the caret out of the window" {
     let rig = open("")
     for _i in 0..60 { key(mut rig, .Space, ui.Mods {}) }
     assert rig.state.caret(rig.now + 1000 * MS).0 <= 256.0 - 2.0
+}
+
+const BOLD: u8 = ui.FACE_USER
+const ITALIC: u8 = ui.FACE_USER + 1
+const BOTH: u8 = ui.FACE_USER + 2
+const BODY: u32 = 0xf4f4f5
+const DIM: u32 = 0xa1a1aa
+const PALE: u32 = 0x71717a
+const ACCENT: u32 = 0xdc2626
+const LINK: u32 = 0x7cacf8
+
+test "every look has its face, size and colour" {
+    let rig = open("# T\n**b** *i* ***x***\n- [x] d\n[l](u)")
+    // Until the faces are known to fit, everything is upright and regular.
+    for d in drawn(rig) { assert d.face == ui.FACE_MONO }
+    rig.state.faces = true
+    rig.scene.invalidate()
+    let _ = frame(mut rig, 0)
+    let looks: Vec<(str, u8, f32, u32)> = []
+    for d in drawn(rig) { if d.text != " " { looks.push((d.text.trim(), d.face, d.size, d.rgb)) } }
+    let mono = ui.FACE_MONO
+    assert looks == [
+        ("#", mono, 21.5, PALE), ("T", BOLD, 21.5, BODY)
+        ("**", mono, 16.5, PALE), ("b", BOLD, 16.5, BODY), ("**", mono, 16.5, PALE)
+        ("*", mono, 16.5, PALE), ("i", ITALIC, 16.5, BODY), ("*", mono, 16.5, PALE)
+        ("***", mono, 16.5, PALE), ("x", BOTH, 16.5, BODY), ("***", mono, 16.5, PALE)
+        ("-", mono, 16.5, ACCENT), ("[x]", mono, 16.5, ACCENT), ("d", mono, 16.5, DIM)
+        ("[", mono, 16.5, PALE), ("l", mono, 16.5, LINK), ("](u)", mono, 16.5, PALE)
+    ]
+}
+
+test "text, selection, caret and pointer agree on a heading" {
+    // 9 cells, each 10 points at the size of ordinary text.
+    let rig = open("# ab *c*d\nx")
+    let end = 28.0 + 9.0 * 10.0 * 21.5 / 16.5
+    rig.state.on(.Edit(.SelectAll), rig.now)
+    rig.state.on(.Edit(.Place { at: 9, extend: true }), rig.now)
+    rig.scene.invalidate()
+    let _ = frame(mut rig, 1000)
+    let last = drawn(rig).filter { d => d.text == "d" }
+    assert (last[0].x + 10.0 * 21.5 / 16.5 - end).abs() < 0.01
+    assert (rig.state.caret(rig.now).0 - end).abs() < 0.01 && (rig.state.ime().x - end).abs() < 0.01
+    let bars = widths(rig).filter { w => (w - (end - 28.0)).abs() < 0.01 }
+    assert bars.len() == 1
+    for k in 0..10u64 {
+        input(mut rig, .Down { x: 28.0 + k.to_f32() * 10.0 * 21.5 / 16.5 + 3.0, y: 40.0 })
+        input(mut rig, .Up { x: 28.0, y: 40.0 })
+        assert rig.state.ed.sel.caret == k
+        let _ = frame(mut rig, 1000)
+    }
+    key(mut rig, .Backspace, ui.Mods {})
+    let _ = frame(mut rig, 10)
+    let ghost = drawn(rig).filter { d => d.text == "d" }
+    assert ghost[0].size == 21.5 && (ghost[0].x - last[0].x).abs() < 0.01
+}
+
+test "the caret does not jump when its line changes size" {
+    let rig = open("")
+    for _i in 0..4 {
+        input(mut rig, .Commit { text: "#" })
+        let _ = frame(mut rig, 5)
+        let before = rig.state.caret(rig.now).0
+        rig.state.on(.Edit(.Insert("#")), rig.now)
+        assert (rig.state.caret(rig.now).0 - before).abs() < 0.01
+        let _ = frame(mut rig, 5)
+    }
+}
+
+test "text that shrinks while the view glides leaves rows in sight" {
+    let rig = open("```\na\n```\n")
+    key(mut rig, .Down, ui.Mods { cmd: true })
+    rig.state.on(.Edit(.Paste("x\n".repeat(12))), rig.now)
+    let _ = frame(mut rig, 1000)
+    key(mut rig, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    let _ = frame(mut rig, 8)
+    assert rig.shell.runs > 0
+}
+
+test "a long text replaced by a short code block draws at once" {
+    let rig = open("zeile\n".repeat(200))
+    key(mut rig, .Down, ui.Mods { cmd: true })
+    let _ = frame(mut rig, 1000)
+    key(mut rig, .Char { ch: 'a' }, ui.Mods { cmd: true })
+    rig.state.on(.Edit(.Paste("```\na\n```")), rig.now)
+    let _ = frame(mut rig, 8)
+    assert rig.shell.runs > 0
+}
+
+test "any edit can be drawn at any moment" (seed: u64) {
+    let rig = open("# a\n```\nb\n```\n")
+    let bits = seed * 7919 + 13
+    let blocks = ["x\n".repeat(40), "```\nc\n```\n", "## lange Überschrift 🙂 mit `Code`\n", "- ```\n  d\ne\n", "~~f~~"]
+    for _i in 0..150u64 {
+        bits = (bits * 48271 + 11) % 2147483647
+        match bits / 97 % 9 {
+            0 | 1 => rig.state.on(.Edit(.Paste(blocks[bits / 7 % 5].clone())), rig.now)
+            2 => key(mut rig, .Char { ch: 'z' }, ui.Mods { cmd: true })
+            3 => key(mut rig, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+            4 => key(mut rig, .Char { ch: 'a' }, ui.Mods { cmd: true })
+            5 => key(mut rig, .Backspace, ui.Mods {})
+            6 => key(mut rig, if bits % 2 == 0 { .Down } else { .Up }, ui.Mods { cmd: true })
+            7 => input(mut rig, .Wheel { x: 50.0, y: 50.0, dy: (bits % 4000).to_f32() - 2000.0, precise: bits % 3 == 0 })
+            _ => rig.state.on(.Fit { w: 100.0 + (bits % 300).to_f32(), h: 60.0 + (bits / 5 % 300).to_f32(), cell: 10.0, still: bits % 5 == 0 }, rig.now)
+        }
+        let _ = frame(mut rig, bits / 11 % 12)
+        assert (rig.state.scroll.at(rig.now) / 26.0).to_u64() < rig.state.ed.layout.rows.len()
+    }
 }

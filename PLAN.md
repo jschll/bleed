@@ -25,8 +25,16 @@ Am 2026-12-27 im Prototyp abgenommen. Grundlage sind die Standardeffekte von
 - Text, Undo und Auswahl: `ui.doc`. Die Textansicht ist eigener Code, weil `v.editor` nur eine Schrift
   annimmt und keine einzelnen Zeichen animiert.
 - Nur Zeichen, die sich gerade bewegen, sind einzelne Elemente. Der übrige Text besteht aus normalen Zeilen.
-- Monospace-Schrift.
+- Monospace-Schrift, 16,5 pt in Zeilen von 26 pt. Fett und kursiv sind die gleich breiten Schnitte der Systemschrift.
+  Fehlt einer oder ist er anders breit, bleibt alles im normalen Schnitt.
 - Markdown wird direkt im Text formatiert. Die Zeichen `#` und `**` bleiben blass sichtbar.
+- Überschriften der Ebenen 1 bis 3 sind 1,30-, 1,18- und 1,08-mal so groß, die Zeilen bleiben 26 pt hoch.
+  Den Faktor trägt jede Bildschirmzeile (`Row.zoom`). Orte in der Zeile zählen in Zellen normaler Größe.
+  In Listen und Zitaten sind Überschriften nur fett.
+- `mark.blood` formatiert jede Zeile für sich. Eigener Code, weil `pkg/md` keine Positionen im Quelltext
+  liefert. Von den Zeilen darüber zählt nur, ob ein Codeblock offen ist. Der ganze Text wird dafür nur
+  neu gelesen, wenn eine Änderung eine Zeile mit ``` oder ~~~ berührt
+  oder das Ende eines Listenpunkts mit Codeblock.
 - Blood ist auf 0.0.24 festgelegt, die Version des Prototyps.
 
 ## Schritte
@@ -35,7 +43,8 @@ Am 2026-12-27 im Prototyp abgenommen. Grundlage sind die Standardeffekte von
    Tottasten prüfen, denn der Backtick ist auf deutschem Layout eine.
 2. Animation: die Werte oben, dazu Zeilenumbruch. Eingefügter Text animiert als Block.
    „Bewegung reduzieren“ wird beachtet.
-3. Markdown: Überschriften, fett, kursiv, Code, Listen, Links, Zitate.
+3. Markdown (gebaut): Überschriften, fett, kursiv, durchgestrichen, Code, Listen, Aufgaben, Links, Zitate.
+   Offen: Codeblöcke in Zitaten.
 4. Dateien: Öffnen, Sichern, Autosave, `bleed notiz.md` im Terminal.
 5. Abnahme: 10.000 Zeilen bei mindestens 120 fps.
 

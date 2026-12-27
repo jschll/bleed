@@ -1,5 +1,5 @@
-/// Text wrapped to a number of cells. Offsets are UTF-8 bytes, columns are display cells, so an
-/// emoji is two columns wide.
+/// Text wrapped to a number of cells. Offsets are UTF-8 bytes. Widths count display cells, so an
+/// emoji is two wide. Places across a row are in cells of ordinary text, whatever its zoom.
 namespace bleed
 
 const TAB: u64 = 4
@@ -7,12 +7,22 @@ const TAB: u64 = 4
 /// What one visual row shows. A wrapped row ends where the next one starts, a newline sits
 /// between a row's end and the next row's start.
 @derive(Copy, Eq, Show)
-pub struct Row { pub start: u64, pub end: u64 }
+pub struct Row {
+    pub start: u64
+    pub end: u64
+    /// How large its line is, ordinary text being 1.
+    pub zoom: f32 = 1.0
+}
 
 @derive(Copy, Eq, Show)
-pub struct Spot { pub row: u64, pub col: u64 }
+pub struct Spot { pub row: u64, pub x: f32 }
 
-pub struct Layout { pub cols: u64, pub rows: Vec<Row> }
+pub struct Layout {
+    pub cols: u64
+    pub rows: Vec<Row>
+    /// The fenced code blocks, in order.
+    pub blocks: Vec<Block>
+}
 
 /// The cells of the cluster `text[at..next]`.
 pub fn cells(text: str, at: u64, next: u64) -> u64 {
@@ -31,31 +41,39 @@ pub fn width(text: str, from: u64, to: u64) -> u64 {
     n
 }
 
+/// How wide `text[from..to]` is in `row`.
+pub fn Row.across(row: Row, text: str, from: u64, to: u64) -> f32 { width(text, from, to).to_f32() * row.zoom }
+
 /// Appends the rows of `text[from..to]`, whole lines only.
-priv fn wrap(text: str, from: u64, to: u64, cols: u64, mut rows: Vec<Row>) {
-    let start = from
+priv fn Layout.wrap(mut l: Layout, text: str, from: u64, to: u64) {
+    let at = from
+    let k: u64 = 0
+    while at <= to {
+        let end = line_end(text, at)
+        while k < l.blocks.len() && l.blocks[k].end < at { k += 1 }
+        let code = k < l.blocks.len() && l.blocks[k].start <= at
+        wrap_line(text, Row { start: at, end, zoom: if code { 1.0 } else { zoom(text[at..end]) } }, l.cols, mut l.rows)
+        at = end + 1
+    }
+}
+
+/// Appends the rows of one line, given as the row it would be with room enough.
+priv fn wrap_line(text: str, line: Row, width: u64, mut rows: Vec<Row>) {
+    let cols = std.num.max((width.to_f32() / line.zoom).to_u64(), 1)
+    let start = line.start
     let col: u64 = 0
     // Just after the last space of the row: where a word that does not fit moves from.
-    let word = from
+    let word = start
     let word_col: u64 = 0
-    let at = from
-    while at < to {
-        if text.byte(at) == '\n' {
-            rows.push(Row { start, end: at })
-            at += 1
-            start = at
-            word = at
-            col = 0
-            word_col = 0
-            continue
-        }
+    let at = start
+    while at < line.end {
         let next = std.text.next_grapheme(text, at)
         let wide = cells(text, at, next)
         let space = text.byte(at) == ' '
         // Spaces hang over the edge, so a row never starts with the one that ended a word.
         while !space && at > start && col + wide > cols {
             if word == start { word = at; word_col = col }
-            rows.push(Row { start, end: word })
+            rows.push(Row { start, end: word, ..line })
             start = word
             col -= word_col
             word_col = 0
@@ -64,13 +82,19 @@ priv fn wrap(text: str, from: u64, to: u64, cols: u64, mut rows: Vec<Row>) {
         at = next
         if space { word = at; word_col = col }
     }
-    rows.push(Row { start, end: to })
+    rows.push(Row { start, ..line })
 }
 
 pub fn Layout.new(text: str, cols: u64) -> Layout {
-    let rows: Vec<Row> = []
-    wrap(text, 0, text.len(), cols, mut rows)
-    Layout { cols, rows: move rows }
+    let l = Layout { cols, rows: [], blocks: blocks(text) }
+    l.wrap(text, 0, text.len())
+    l
+}
+
+/// The code block that the line starting at `at` belongs to.
+pub fn Layout.block(l: Layout, at: u64) -> Option<Block> {
+    for b in l.blocks { if b.start <= at && at <= b.end { return .Some(b) } }
+    .None
 }
 
 /// The row a caret at `at` stands in. A caret on a wrap stands at the start of the lower row.
@@ -93,17 +117,20 @@ fn Layout.line(l: Layout, row: u64) -> (u64, u64) {
     (first, last)
 }
 
-/// Follows one splice, wrapping only the lines it touched. `text` is the text after it.
+/// Follows one splice, wrapping only the lines it touched or turned into code or out of it.
+/// `text` is the text after it.
 pub fn Layout.edit(mut l: Layout, text: str, d: ui.doc.EditDelta) {
     let (first, _) = l.line(l.row_of(d.at))
     let (_, last) = l.line(l.row_of(d.at + d.deleted_len))
     let start = l.rows[first].start
     let end = l.rows[last].end - d.deleted_len + d.inserted_len
+    let to = follow_blocks(mut l.blocks, text, ui.doc.ByteSpan { start, end }, d)
+    if to > end { last = l.line(l.row_of(to - d.inserted_len + d.deleted_len)).1 }
     let below = l.rows.slice(last + 1, l.rows.len())
     l.rows.truncate(first)
-    wrap(text, start, end, l.cols, mut l.rows)
+    l.wrap(text, start, to)
     for r in below {
-        l.rows.push(Row { start: r.start - d.deleted_len + d.inserted_len, end: r.end - d.deleted_len + d.inserted_len })
+        l.rows.push(Row { start: r.start - d.deleted_len + d.inserted_len, end: r.end - d.deleted_len + d.inserted_len, ..r })
     }
 }
 
@@ -115,17 +142,17 @@ pub fn Layout.row_end(l: Layout, text: str, row: u64) -> u64 {
 
 pub fn Layout.spot(l: Layout, text: str, at: u64) -> Spot {
     let row = l.row_of(at)
-    Spot { row, col: width(text, l.rows[row].start, at) }
+    Spot { row, x: l.rows[row].across(text, l.rows[row].start, at) }
 }
 
-/// The caret offset nearest to `x` cells into `row`.
+/// The caret offset nearest to `x` in `row`.
 pub fn Layout.offset(l: Layout, text: str, row: u64, x: f32) -> u64 {
     let end = l.row_end(text, row)
     let left: f32 = 0.0
     let p = l.rows[row].start
     while p < end {
         let next = std.text.next_grapheme(text, p)
-        let wide = cells(text, p, next).to_f32()
+        let wide = l.rows[row].across(text, p, next)
         if x < left + wide / 2.0 { break }
         left += wide
         p = next

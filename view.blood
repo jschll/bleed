@@ -5,7 +5,14 @@ const FONT_PT: f32 = 16.5
 const ROW: f32 = 26.0
 /// Also what keeps the first row clear of the traffic lights.
 const PAD: f32 = 28.0
+/// How far a code block's panel reaches beyond its text.
+const PANEL: f32 = 12.0
+/// How far down a row the line through struck text runs.
+const STRIKE: f32 = 14.0
 const NAME: str = "editor"
+const FACE_BOLD: u8 = ui.FACE_USER
+const FACE_ITALIC: u8 = FACE_BOLD + 1
+const FACE_BOLD_ITALIC: u8 = FACE_BOLD + 2
 
 pub enum Msg {
     Edit(Cmd)
@@ -28,6 +35,8 @@ pub struct State {
     pub w: f32
     pub h: f32
     pub cell: f32 = 10.0
+    /// The bold and italic faces are there and as wide as the regular one.
+    pub faces: bool = false
     pub scroll: Ease = Ease {}
     /// The first byte in sight, which a resize keeps in sight.
     top: u64 = 0
@@ -36,15 +45,34 @@ pub struct State {
 
 pub fn State.new(move text: str, w: f32, h: f32) -> State { State { ed: Editor.new(move text, 60), w, h } }
 
-pub fn font() -> ui.Font { ui.Font.sized(FONT_PT, ui.FACE_MONO) }
+pub fn Ink.color(ink: Ink) -> ui.Color {
+    let t = ui.Theme.dark()
+    match ink {
+        .Body => t.text
+        .Dim => t.muted
+        .Pale => t.subtle
+        .Accent => t.accent
+        .Link => ui.Color.from_rgb(0x7cacf8, 1.0)
+    }
+}
+
+priv fn code_ground() -> ui.Color { ui.Color.from_rgb(0x1e1e22, 1.0) }
+
+/// Text on the grid of cells, which its host need not measure again.
+priv fn State.style(s: State, k: Look, zoom: f32, opacity: f32) -> ui.Style {
+    let face = if !s.faces { ui.FACE_MONO } else if k.bold && k.italic { FACE_BOLD_ITALIC } else if k.bold { FACE_BOLD } else if k.italic { FACE_ITALIC } else { ui.FACE_MONO }
+    ui.Style { font: ui.Font.sized(FONT_PT * zoom, face), color: .Some(k.ink.color()), opacity, skip_text_measure: true }
+}
 
 /// The height the text can be seen in.
 priv fn State.room(s: State) -> f32 { std.f32.max(s.h - 2.0 * PAD, ROW) }
 
 /// Scrolls to `y`, no further than the text goes.
 priv fn State.scroll_to(mut s: State, y: f32, now: u64, still: bool) {
-    let end = std.f32.max(s.ed.layout.rows.len().to_f32() * ROW - s.room(), 0.0)
-    s.scroll.aim(std.f32.clamp(y, 0.0, end), now, still)
+    let rows = s.ed.layout.rows.len().to_f32()
+    s.scroll.aim(std.f32.clamp(y, 0.0, std.f32.max(rows * ROW - s.room(), 0.0)), now, still)
+    // The text may have become shorter than where the glide starts. A row always stays in sight.
+    s.scroll.from = std.f32.min(s.scroll.from, (rows - 1.0) * ROW)
     s.top = s.ed.layout.rows[(s.scroll.to / ROW).to_u64()].start
 }
 
@@ -147,24 +175,27 @@ priv fn State.reply(s: State, move e: ui.InputEvent) -> ui.Reply<Msg> {
 
 /// Neighbouring clusters drawn as one run of text.
 @derive(Copy, Eq, Show)
-pub struct Piece { pub start: u64, pub end: u64, pub cells: u64, pub born: u64 = 0 }
+pub struct Piece { pub start: u64, pub end: u64, pub cells: u64, pub born: u64 = 0, pub look: Look = Look {} }
 
-/// Cuts a row into the runs that rise together. A cluster outside the Latin, Greek and Cyrillic
+/// Cuts a row into the runs that look alike and rise together. `spans` cover its line. A cluster outside the Latin, Greek and Cyrillic
 /// blocks stands alone: its glyph may come from another font and must not shift the cells after it.
-pub fn pieces(ed: Editor, row: Row, now: u64) -> Vec<Piece> {
+pub fn pieces(ed: Editor, row: Row, spans: Vec<Span>, now: u64) -> Vec<Piece> {
     let text = ed.doc.text()
     let out: Vec<Piece> = []
     let alone = true
+    let k: u64 = 0
     let p = row.start
     while p < row.end {
         let next = std.text.next_grapheme(text, p)
         let born: u64 = 0
         for r in ed.fx.rises { if r.span.start <= p && p < r.span.end && secs(now, r.born) < RISE_S { born = r.born } }
+        while spans[k].end <= p { k += 1 }
+        let look = spans[k].look
         let wide = cells(text, p, next)
         let odd = next - p > 2 || text.byte(p) == '\t'
         let last = out.len()
-        if alone || odd || out[last - 1].born != born {
-            out.push(Piece { start: p, end: next, cells: wide, born })
+        if alone || odd || out[last - 1].born != born || out[last - 1].look != look {
+            out.push(Piece { start: p, end: next, cells: wide, born, look })
         } else {
             out[last - 1].end = next
             out[last - 1].cells += wide
@@ -178,54 +209,87 @@ pub fn pieces(ed: Editor, row: Row, now: u64) -> Vec<Piece> {
 /// A spot inside its container.
 priv fn at(x: f32, y: f32) -> ui.Box { ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } } }
 
-priv fn draw_row(s: State, i: u64, now: u64, mut v: ui.View<Msg>) {
+/// Bars behind or through what `has` picks of `row`.
+priv fn draw_bars(s: State, key: str, row: Row, spans: Vec<Span>, y: f32, h: f32, ink: ui.Color, mut v: ui.View<Msg>, has: |Look| -> bool) {
+    let text = s.ed.doc.text()
+    let k: u64 = 0
+    while k < spans.len() {
+        let from = std.num.max(spans[k].start, row.start)
+        let on = has(spans[k].look)
+        k += 1
+        if !on { continue }
+        while k < spans.len() && has(spans[k].look) { k += 1 }
+        let to = std.num.min(spans[k - 1].end, row.end)
+        if from >= to { continue }
+        let w = row.across(text, from, to) * s.cell
+        v.col("$key$from", at(row.across(text, row.start, from) * s.cell, y)) { v =>
+            v.rect("bar", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(ink), radius: std.f32.min(h / 2.0, 4.0) }) })
+        }
+    }
+}
+
+/// The panels behind the code blocks among the rows `[first, last)`, `y` being the top of `first`.
+priv fn draw_panels(s: State, first: u64, last: u64, y: f32, mut v: ui.View<Msg>) {
+    let rows = s.ed.layout.rows
+    for b in s.ed.layout.blocks {
+        if b.end < rows[first].start || b.start > rows[last - 1].end { continue }
+        let from = std.num.max(s.ed.layout.row_of(b.start), first)
+        let to = std.num.min(s.ed.layout.row_of(b.end) + 1, last)
+        v.col("panel${b.start}", at(PAD - PANEL, y + (from - first).to_f32() * ROW)) { v =>
+            v.rect("bar", ui.Box { w: .Fixed(s.w - 2.0 * (PAD - PANEL)), h: .Fixed((to - from).to_f32() * ROW), style: v.style(ui.Style { bg: .Some(code_ground()), radius: 6.0 }) })
+        }
+    }
+}
+
+priv fn draw_row(s: State, i: u64, spans: Vec<Span>, block: bool, now: u64, mut v: ui.View<Msg>) {
     let text = s.ed.doc.text()
     let row = s.ed.layout.rows[i]
+    if !block { draw_bars(s, "code", row, spans, 2.0, ROW - 4.0, code_ground(), mut v) { k => k.code } }
     let (lo, hi) = s.ed.range()
     let from = std.num.max(lo, row.start)
     let to = std.num.min(hi, row.end)
     let newline = lo <= row.end && hi > row.end && text.byte(row.end) == '\n'
     if from < to || newline {
-        let x = width(text, row.start, from).to_f32() * s.cell
+        let x = row.across(text, row.start, from) * s.cell
         // A selected newline shows as half a cell.
-        let w = (width(text, from, to).to_f32() + if newline { 0.5 } else { 0.0 }) * s.cell
+        let w = (row.across(text, from, to) + if newline { 0.5 * row.zoom } else { 0.0 }) * s.cell
         v.col("selection", at(x, 0.0)) { v =>
-            v.rect("bar", ui.Box { w: .Fixed(w), h: .Fixed(ROW), style: v.style(ui.Style { bg: .Some(ui.Theme.dark().accent.with_alpha(0.3)) }) })
+            v.rect("bar", ui.Box { w: .Fixed(w), h: .Fixed(ROW), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x32323a, 1.0)) }) })
         }
     }
     v.row("text", ui.Box { h: .Fixed(ROW) }) { v =>
         let n: u64 = 0
-        for p in pieces(s.ed, row, now) {
-            let w = p.cells.to_f32() * s.cell
+        for p in pieces(s.ed, row, spans, now) {
+            let w = p.cells.to_f32() * row.zoom * s.cell
             let (below, opacity): (f32, f32) = if p.born > 0 { rise(now, p.born) } else { (0.0, 1.0) }
             v.col_ix(n, ui.Box { w: .Fixed(w), h: .Fixed(ROW + below * ROW), pad: at(0.0, below * ROW).pad }) { v =>
                 // The spare cell keeps the host from cutting a glyph wider than its cells.
-                v.text_box("run", text[p.start..p.end], .Fixed(w + s.cell), .Fixed(ROW), v.style(ui.Style { font: font(), opacity, skip_text_measure: true }))
+                v.text_box("run", text[p.start..p.end], .Fixed(w + row.zoom * s.cell), .Fixed(ROW), v.style(s.style(p.look, row.zoom, opacity)))
             }
             n += 1
         }
     }
+    draw_bars(s, "strike", row, spans, STRIKE, 1.0, Ink.Dim.color(), mut v) { k => k.strike }
 }
 
 priv fn draw_bursts(s: State, top: f32, now: u64, mut v: ui.View<Msg>) {
-    let ink = ui.Theme.dark().text
     for b in s.ed.fx.bursts {
         let (up, opacity) = ghost(now, b.born)
         let y = top + b.at.row.to_f32() * ROW - up
         if opacity > 0.0 && y > 0.0 {
-            v.col("ghost${b.born}.${b.at.col}", at(PAD + b.at.col.to_f32() * s.cell, y)) { v =>
-                v.text_box("glyph", b.text, .Fixed(3.0 * s.cell), .Fixed(ROW), v.style(ui.Style { font: font(), opacity, skip_text_measure: true }))
+            v.col("ghost${b.born}.${b.at.x.to_u64()}", at(PAD + b.at.x * s.cell, y)) { v =>
+                v.text_box("glyph", b.text, .Fixed(3.0 * b.zoom * s.cell), .Fixed(ROW), v.style(s.style(b.look, b.zoom, opacity)))
             }
         }
     }
     v.canvas("shards", ui.Size { w: s.w, h: s.h }) { c, _ =>
         for b in s.ed.fx.bursts {
             for k in 0..SHARDS {
-                let p = shard(now, b.born + b.at.col, k, s.cell, ROW)
+                let p = shard(now, b.born + b.at.x.to_u64(), k, b.zoom * s.cell, ROW)
                 if p.alpha > 0.0 {
-                    let x = PAD + b.at.col.to_f32() * s.cell + p.x
+                    let x = PAD + b.at.x * s.cell + p.x
                     let y = top + b.at.row.to_f32() * ROW + p.y
-                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + p.size, y), ui.canvas.StrokeStyle { width: p.size, ink: ink.with_alpha(p.alpha) })
+                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + p.size, y), ui.canvas.StrokeStyle { width: p.size, ink: b.look.ink.color().with_alpha(p.alpha) })
                 }
             }
         }
@@ -234,27 +298,28 @@ priv fn draw_bursts(s: State, top: f32, now: u64, mut v: ui.View<Msg>) {
 
 /// The caret as it glides, in the window. Spaces may hang over the edge, the caret stops there.
 pub fn State.caret(s: State, now: u64) -> (f32, f32) {
-    (std.f32.min(PAD + s.ed.fx.caret_col.at(now) * s.cell, s.w - PAD), PAD + s.ed.fx.caret_row.at(now) * ROW - s.scroll.at(now))
+    (std.f32.min(PAD + s.ed.fx.caret_x.at(now) * s.cell, s.w - PAD), PAD + s.ed.fx.caret_row.at(now) * ROW - s.scroll.at(now))
 }
 
 /// Where an input method hangs its panel: at the caret's resting place.
 pub fn State.ime(s: State) -> ui.ImeCursor {
     let y = PAD + s.ed.fx.caret_row.to * ROW - s.scroll.to
-    ui.ImeCursor.at(ui.Rect.new(PAD + s.ed.fx.caret_col.to * s.cell, y, 2.0, ROW), 0, 0)
+    ui.ImeCursor.at(ui.Rect.new(PAD + s.ed.fx.caret_x.to * s.cell, y, 2.0, ROW), 0, 0)
 }
 
 priv fn draw_caret(s: State, now: u64, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let (x, y) = s.caret(now)
     if y < 0.0 { return }
+    let zoom = s.ed.layout.rows[s.ed.layout.row_of(s.ed.sel.caret)].zoom
     let pending = s.ed.pending
     if !pending.is_empty() {
-        let w = std.text.str_width(pending).to_f32() * s.cell
+        let w = std.text.str_width(pending).to_f32() * zoom * s.cell
         v.col("pending", at(x, y)) { v =>
-            v.text_box("text", pending, .Fixed(w), .Fixed(ROW - 3.0), v.style(ui.Style { font: font(), bg: .Some(t.bg), skip_text_measure: true }))
+            v.text_box("text", pending, .Fixed(w), .Fixed(ROW - 3.0), v.style(ui.Style { bg: .Some(t.bg), ..s.style(Look {}, zoom, 1.0) }))
             v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.text) }) })
         }
-        x += width(pending, 0, std.num.min(s.ed.pending_caret, pending.len())).to_f32() * s.cell
+        x += width(pending, 0, std.num.min(s.ed.pending_caret, pending.len())).to_f32() * zoom * s.cell
     }
     v.col("caret", at(x, y + 3.0)) { v =>
         v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(t.accent) }) })
@@ -271,9 +336,19 @@ pub fn State.draw(s: State, mut v: ui.View<Msg>) {
     let last = std.num.min(first + (s.h / ROW).to_u64() + 2, s.ed.layout.rows.len())
     v.stack(NAME, ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Theme.dark().bg) }) }) { v =>
         // `PAD` is taller than a row, so the topmost row in sight never starts above the window.
-        v.col("rows", at(PAD, PAD + first.to_f32() * ROW - scroll)) { v =>
+        let top = PAD + first.to_f32() * ROW - scroll
+        draw_panels(s, first, last, top, mut v)
+        v.col("rows", at(PAD, top)) { v =>
+            let spans: Vec<Span> = []
+            let block = false
             for i in first..last {
-                v.stack_ix(i, ui.Box { h: .Fixed(ROW) }) { v => draw_row(s, i, now, mut v) }
+                let start = s.ed.layout.rows[i].start
+                // The rows of one wrapped line share its looks.
+                if i == first || s.ed.doc.text().byte(start - 1) == '\n' {
+                    spans = s.ed.marks(i)
+                    block = s.ed.layout.block(s.ed.layout.rows[s.ed.layout.line(i).0].start) is .Some(_)
+                }
+                v.stack_ix(i, ui.Box { h: .Fixed(ROW) }) { v => draw_row(s, i, spans, block, now, mut v) }
             }
         }
         draw_bursts(s, PAD - scroll, now, mut v)
