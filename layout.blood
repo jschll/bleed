@@ -1,0 +1,134 @@
+/// Text wrapped to a number of cells. Offsets are UTF-8 bytes, columns are display cells, so an
+/// emoji is two columns wide.
+namespace bleed
+
+const TAB: u64 = 4
+
+/// What one visual row shows. A wrapped row ends where the next one starts, a newline sits
+/// between a row's end and the next row's start.
+@derive(Copy, Eq, Show)
+pub struct Row { pub start: u64, pub end: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Spot { pub row: u64, pub col: u64 }
+
+pub struct Layout { pub cols: u64, pub rows: Vec<Row> }
+
+/// The cells of the cluster `text[at..next]`.
+pub fn cells(text: str, at: u64, next: u64) -> u64 {
+    if text.byte(at) == '\t' { TAB } else if next == at + 1 { 1 } else { std.text.grapheme_width(text[at..next]) }
+}
+
+/// The cells of `text[from..to]`.
+pub fn width(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let p = from
+    while p < to {
+        let next = std.text.next_grapheme(text, p)
+        n += cells(text, p, next)
+        p = next
+    }
+    n
+}
+
+/// Appends the rows of `text[from..to]`, whole lines only.
+priv fn wrap(text: str, from: u64, to: u64, cols: u64, mut rows: Vec<Row>) {
+    let start = from
+    let col: u64 = 0
+    // Just after the last space of the row: where a word that does not fit moves from.
+    let word = from
+    let word_col: u64 = 0
+    let at = from
+    while at < to {
+        if text.byte(at) == '\n' {
+            rows.push(Row { start, end: at })
+            at += 1
+            start = at
+            word = at
+            col = 0
+            word_col = 0
+            continue
+        }
+        let next = std.text.next_grapheme(text, at)
+        let wide = cells(text, at, next)
+        let space = text.byte(at) == ' '
+        // Spaces hang over the edge, so a row never starts with the one that ended a word.
+        while !space && at > start && col + wide > cols {
+            if word == start { word = at; word_col = col }
+            rows.push(Row { start, end: word })
+            start = word
+            col -= word_col
+            word_col = 0
+        }
+        col += wide
+        at = next
+        if space { word = at; word_col = col }
+    }
+    rows.push(Row { start, end: to })
+}
+
+pub fn Layout.new(text: str, cols: u64) -> Layout {
+    let rows: Vec<Row> = []
+    wrap(text, 0, text.len(), cols, mut rows)
+    Layout { cols, rows: move rows }
+}
+
+/// The row a caret at `at` stands in. A caret on a wrap stands at the start of the lower row.
+pub fn Layout.row_of(l: Layout, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.rows.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.rows[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The first and last row of the line that `row` belongs to.
+fn Layout.line(l: Layout, row: u64) -> (u64, u64) {
+    let first = row
+    while first > 0 && l.rows[first - 1].end == l.rows[first].start { first -= 1 }
+    let last = row
+    while last + 1 < l.rows.len() && l.rows[last].end == l.rows[last + 1].start { last += 1 }
+    (first, last)
+}
+
+/// Follows one splice, wrapping only the lines it touched. `text` is the text after it.
+pub fn Layout.edit(mut l: Layout, text: str, d: ui.doc.EditDelta) {
+    let (first, _) = l.line(l.row_of(d.at))
+    let (_, last) = l.line(l.row_of(d.at + d.deleted_len))
+    let start = l.rows[first].start
+    let end = l.rows[last].end - d.deleted_len + d.inserted_len
+    let below = l.rows.slice(last + 1, l.rows.len())
+    l.rows.truncate(first)
+    wrap(text, start, end, l.cols, mut l.rows)
+    for r in below {
+        l.rows.push(Row { start: r.start - d.deleted_len + d.inserted_len, end: r.end - d.deleted_len + d.inserted_len })
+    }
+}
+
+/// The last offset whose caret stands in `row`.
+pub fn Layout.row_end(l: Layout, text: str, row: u64) -> u64 {
+    let r = l.rows[row]
+    if row + 1 < l.rows.len() && l.rows[row + 1].start == r.end { std.text.prev_grapheme(text, r.end) } else { r.end }
+}
+
+pub fn Layout.spot(l: Layout, text: str, at: u64) -> Spot {
+    let row = l.row_of(at)
+    Spot { row, col: width(text, l.rows[row].start, at) }
+}
+
+/// The caret offset nearest to `x` cells into `row`.
+pub fn Layout.offset(l: Layout, text: str, row: u64, x: f32) -> u64 {
+    let end = l.row_end(text, row)
+    let left: f32 = 0.0
+    let p = l.rows[row].start
+    while p < end {
+        let next = std.text.next_grapheme(text, p)
+        let wide = cells(text, p, next).to_f32()
+        if x < left + wide / 2.0 { break }
+        left += wide
+        p = next
+    }
+    p
+}

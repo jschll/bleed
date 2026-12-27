@@ -1,0 +1,190 @@
+namespace bleed.edit_tests
+
+const MS: u64 = 1_000_000
+
+priv fn typed(text: str, cols: u64) -> bleed.Editor {
+    let ed = bleed.Editor.new("", cols)
+    write(mut ed, text)
+    ed
+}
+
+/// One command per cluster, a millisecond apart, as a keyboard sends them.
+priv fn write(mut ed: bleed.Editor, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        ed.apply(.Insert(text[at..next].clone()), at * MS)
+        at = next
+    }
+}
+
+priv fn back(mut ed: bleed.Editor, n: u64) {
+    for _i in 0..n { ed.apply(.Delete { unit: .Grapheme, right: false }, 0) }
+}
+
+priv fn left(mut ed: bleed.Editor, n: u64, extend: bool) {
+    for _i in 0..n { ed.apply(.Move { unit: .Grapheme, right: false, extend }, 0) }
+}
+
+priv fn at(offset: u64) -> ui.doc.Selection { ui.doc.Selection { anchor: offset, caret: offset } }
+
+test "umlauts and emoji go in one keystroke" {
+    let ed = typed("ü👩‍👩‍👧ä", 40)
+    back(mut ed, 1)
+    assert ed.doc.text() == "ü👩‍👩‍👧"
+    back(mut ed, 1)
+    assert ed.doc.text() == "ü"
+    left(mut ed, 1, false)
+    ed.apply(.Delete { unit: .Grapheme, right: true }, 0)
+    assert ed.doc.text() == "" && ed.sel == at(0)
+}
+
+test "typing replaces the selection" {
+    let ed = typed("eins zwei", 40)
+    ed.apply(.Move { unit: .Word, right: false, extend: true }, 0)
+    assert ed.selected() == "zwei"
+    write(mut ed, "x")
+    assert ed.doc.text() == "eins x" && ed.sel == at(6)
+}
+
+test "up and down follow wrapped rows and remember the column" {
+    let ed = typed("eins zwei drei\nab\nvier fuenf", 9)
+    // Rows: "eins zwei ", "drei", "ab", "vier ", "fuenf".
+    ed.apply(.Place { at: 8, extend: false }, 0)
+    let row: Vec<u64> = []
+    for _i in 0..5 {
+        ed.apply(.Vertical { rows: 1, down: true, extend: false }, 0)
+        row.push(ed.sel.caret)
+    }
+    // The end of "drei", of "ab", before the space of "vier ", the end of "fuenf", the document's end.
+    assert row == [14, 17, 22, 28, 28]
+    ed.apply(.Vertical { rows: 1, down: false, extend: false }, 0)
+    assert ed.sel.caret == 22
+    ed.apply(.Vertical { rows: 100, down: false, extend: false }, 0)
+    assert ed.sel.caret == 8
+}
+
+test "line steps stop at the visual row" {
+    let ed = typed("eins zwei drei", 9)
+    ed.apply(.Place { at: 3, extend: false }, 0)
+    ed.apply(.Move { unit: .Line, right: true, extend: false }, 0)
+    assert ed.sel.caret == 9
+    ed.apply(.Delete { unit: .Line, right: false }, 0)
+    assert ed.doc.text() == " drei"
+}
+
+test "undo takes back words, redo returns them" {
+    let ed = typed("eins zwei drei", 40)
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == "eins zwei " && ed.sel == at(10)
+    ed.apply(.Undo, 0)
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == "" && ed.sel == at(0)
+    ed.apply(.Undo, 0)
+    ed.apply(.Redo, 0)
+    ed.apply(.Redo, 0)
+    assert ed.doc.text() == "eins zwei " && ed.sel == at(10)
+}
+
+test "undo returns a replaced selection and a run of erasing in one step" {
+    let ed = typed("eins zwei", 40)
+    ed.apply(.Move { unit: .Word, right: false, extend: true }, 0)
+    write(mut ed, "drei")
+    assert ed.doc.text() == "eins drei"
+    back(mut ed, 6)
+    assert ed.doc.text() == "ein"
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == "eins drei" && ed.sel == at(9)
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == "eins zwei" && ed.sel == at(9)
+}
+
+test "a step that ends up changing nothing keeps older steps apart" {
+    let ed = typed("ab", 40)
+    ed.apply(.SelectAll, 0)
+    write(mut ed, "abc")
+    assert ed.doc.text() == "abc"
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == "ab"
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == ""
+}
+
+test "moving the caret starts a new undo step" {
+    let ed = typed("ab", 40)
+    left(mut ed, 1, false)
+    ed.apply(.Move { unit: .Grapheme, right: true, extend: false }, 0)
+    write(mut ed, "c")
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == "ab"
+}
+
+test "typing inside a line moves the right glyph and leaves the rest still" {
+    let ed = typed("abd", 40)
+    let now = 1000 * MS
+    left(mut ed, 1, false)
+    ed.apply(.Insert("c"), now)
+    left(mut ed, 1, false)
+    ed.apply(.Insert("ü"), now + 10 * MS)
+    assert ed.doc.text() == "abücd"
+    assert ed.fx.rises.len() == 2
+    assert ed.fx.rises[0].span == ui.doc.ByteSpan { start: 4, end: 5 }
+    assert ed.fx.rises[1].span == ui.doc.ByteSpan { start: 2, end: 4 }
+    // Erasing a rising glyph drops it instead of handing its motion to a neighbour.
+    ed.apply(.Delete { unit: .Grapheme, right: false }, now + 20 * MS)
+    assert ed.fx.rises.len() == 1 && ed.fx.rises[0].span == ui.doc.ByteSpan { start: 2, end: 3 }
+}
+
+test "a paste rises as one block, an erased selection bursts a handful of times" {
+    let ed = bleed.Editor.new("", 200)
+    ed.apply(.Paste("eins zwei drei vier\r\nfünf sechs"), 0)
+    assert ed.doc.text() == "eins zwei drei vier\nfünf sechs"
+    assert ed.fx.rises.len() == 1 && ed.fx.rises[0].span.len() == ed.doc.len()
+    ed.apply(.SelectAll, 0)
+    ed.apply(.Delete { unit: .Grapheme, right: false }, 0)
+    assert ed.doc.text() == "" && ed.fx.rises.is_empty() && ed.fx.bursts.len() == 5
+}
+
+test "undo and redo move only the caret" {
+    let ed = typed("eins", 40)
+    let now = 5000 * MS
+    ed.apply(.Undo, now)
+    ed.apply(.Redo, now + 50 * MS)
+    assert ed.fx.rises.is_empty() && ed.fx.bursts.is_empty() && ed.fx.moving(now + 50 * MS)
+    assert !ed.fx.moving(now + 1000 * MS)
+}
+
+test "effects end, and reduced motion never starts them" {
+    let ed = typed("ab", 40)
+    let now = 1000 * MS
+    ed.apply(.Insert("c"), now)
+    assert ed.fx.moving(now + 100 * MS)
+    ed.apply(.Delete { unit: .Grapheme, right: false }, now + 100 * MS)
+    assert ed.fx.moving(now + 400 * MS) && !ed.fx.moving(now + 700 * MS)
+    ed.fx.still = true
+    ed.apply(.Insert("c"), now + 800 * MS)
+    ed.apply(.Delete { unit: .Grapheme, right: false }, now + 800 * MS)
+    assert !ed.fx.moving(now + 800 * MS)
+}
+
+test "a word is selected without its punctuation or the next line" {
+    let ed = typed("ja, übrigens.\nnein", 40)
+    ed.apply(.SelectWord(6), 0)
+    assert ed.selected() == "übrigens"
+    ed.apply(.SelectWord(15), 0)
+    assert ed.selected() == "nein"
+}
+
+test "redo only brings back what was undone" {
+    let ed = bleed.Editor.new("ab", 40)
+    ed.apply(.Place { at: 2, extend: false }, 0)
+    write(mut ed, "c")
+    ed.apply(.SelectAll, 0)
+    write(mut ed, "abc")
+    ed.apply(.Redo, 0)
+    assert ed.doc.text() == "abc"
+    ed.apply(.Undo, 0)
+    assert ed.doc.text() == "ab"
+    for _i in 0..2 { ed.apply(.Redo, 0) }
+    assert ed.doc.text() == "abc"
+}

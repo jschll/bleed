@@ -1,0 +1,132 @@
+/// The motion of typing and erasing, after Metalterm's defaults (MIT, github.com/pioner92/metalterm).
+/// Everything here is a pure function of the time since an edit.
+namespace bleed
+
+const RISE_S: f32 = 0.1385
+const RISE_ALPHA: f32 = 0.85
+/// Of a row's height.
+const RISE_WAY: f32 = 0.125
+const SHARDS: u64 = 7
+const SHARD_ALPHA: f32 = 0.55
+const SHARD_SPEED: f32 = 0.6
+const GRAVITY: f32 = 52.0
+const LIFE: f32 = 0.923077
+const LIFE_RATE: f32 = 2.230769
+const BURST_S: f32 = 0.46
+const EASE_RATE: f32 = 26.0
+/// More bursts than this only happen under key repeat, and one canvas holds 256 strokes.
+const MAX_BURSTS: u64 = 32
+
+/// Typed or pasted bytes on their way up. One paste is one of these.
+@derive(Copy)
+pub struct Rise { pub span: ui.doc.ByteSpan, pub born: u64 }
+
+/// An erased cluster falling apart where it stood.
+pub struct Burst { pub text: str, pub at: Spot, pub born: u64 }
+
+/// One piece of a burst, in points from the top left of the erased cluster.
+@derive(Copy)
+pub struct Shard { pub x: f32, pub y: f32, pub size: f32, pub alpha: f32 }
+
+/// A number that closes in on `to` exponentially.
+@derive(Copy)
+pub struct Ease { pub from: f32 = 0.0, pub to: f32 = 0.0, pub since: u64 = 0 }
+
+pub struct Fx {
+    /// Reduce Motion is on: nothing moves.
+    pub still: bool = false
+    pub rises: Vec<Rise> = []
+    pub bursts: Vec<Burst> = []
+    pub caret_row: Ease = Ease {}
+    pub caret_col: Ease = Ease {}
+}
+
+pub fn secs(now: u64, since: u64) -> f32 { if now <= since { 0.0 } else { (now - since).to_f32() / 1000000000.0 } }
+
+/// CSS cubic-bezier(0.2, 0.85, 0.25, 1).
+priv fn curve(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let u = t
+    for _i in 0..4u64 {
+        let w = 1.0 - u
+        let x = 3.0 * w * w * u * 0.2 + 3.0 * w * u * u * 0.25 + u * u * u
+        let dx = 3.0 * w * w * 0.2 + 6.0 * w * u * 0.05 + 3.0 * u * u * 0.75
+        u = std.num.clamp(u - (x - t) / dx, 0.0, 1.0)
+    }
+    let w = 1.0 - u
+    3.0 * w * w * u * 0.85 + 3.0 * w * u * u + u * u * u
+}
+
+/// How far a cluster born at `born` still is below its row, in row heights, and its opacity.
+pub fn rise(now: u64, born: u64) -> (f32, f32) {
+    let left = 1.0 - curve(secs(now, born) / RISE_S)
+    (left * RISE_WAY, 1.0 - left * RISE_ALPHA)
+}
+
+/// The erased cluster itself: how far it has drifted up, in points, and its opacity.
+pub fn ghost(now: u64, born: u64) -> (f32, f32) {
+    let age = secs(now, born)
+    let life = std.f32.max(LIFE - LIFE_RATE * age, 0.0)
+    (6.0 * age, life * life * SHARD_ALPHA)
+}
+
+/// A repeatable number in 0..1. Squaring breaks the straight lines a linear generator draws.
+priv fn rnd(seed: u64, i: u64) -> f32 {
+    let x = (seed % 1000003 + i * 7919 + 17) % 1000003
+    for k in 0..4u64 { x = (x * x + x * 48271 + i * 104729 + k * 31337 + 11) % 1000003 }
+    x.to_f32() / 1000003.0
+}
+
+/// Piece `k` of a burst whose cluster is `w` by `h` points.
+pub fn shard(now: u64, born: u64, k: u64, w: f32, h: f32) -> Shard {
+    let age = secs(now, born)
+    let r = rnd(born, k * 5 + 4)
+    let life = std.f32.max((0.7 + rnd(born, k * 5 + 3) * 0.4) * LIFE - LIFE_RATE * age, 0.0)
+    Shard {
+        x: rnd(born, k * 5) * w + (rnd(born, k * 5 + 2) - 0.5) * 34.0 * SHARD_SPEED * age
+        y: rnd(born, k * 5 + 1) * h - (8.0 + r * 34.0) * SHARD_SPEED * age + 0.5 * GRAVITY * age * age
+        size: 1.0 + r * 1.6
+        alpha: life * life * SHARD_ALPHA
+    }
+}
+
+fn Ease.moving(e: Ease, now: u64) -> bool {
+    // A few hundredths of a point, for columns and rows alike.
+    (e.from - e.to).abs() * std.f32.exp(0.0 - EASE_RATE * secs(now, e.since)) > 0.003
+}
+
+pub fn Ease.at(e: Ease, now: u64) -> f32 {
+    if e.moving(now) { e.to + (e.from - e.to) * std.f32.exp(0.0 - EASE_RATE * secs(now, e.since)) } else { e.to }
+}
+
+pub fn Ease.aim(mut e: Ease, to: f32, now: u64, still: bool) {
+    e = Ease { from: if still { to } else { e.at(now) }, to, since: now }
+}
+
+/// Whether anything is still moving, so another frame is worth drawing.
+pub fn Fx.moving(f: Fx, now: u64) -> bool {
+    for r in f.rises { if secs(now, r.born) < RISE_S { return true } }
+    for b in f.bursts { if secs(now, b.born) < BURST_S { return true } }
+    f.caret_row.moving(now) || f.caret_col.moving(now)
+}
+
+/// Keeps moving clusters on their bytes across one splice and forgets what has landed.
+fn Fx.follow(mut f: Fx, d: ui.doc.EditDelta, now: u64) {
+    let kept: Vec<Rise> = []
+    for r in f.rises {
+        if secs(now, r.born) < RISE_S && ui.doc.remap_span(r.span, d, .After, .Before) is .Some(span) { kept.push(Rise { span, born: r.born }) }
+    }
+    f.rises = move kept
+    f.bursts.retain { b => secs(now, b.born) < BURST_S }
+}
+
+fn Fx.add_rise(mut f: Fx, span: ui.doc.ByteSpan, now: u64) {
+    if !f.still && span.len() > 0 { f.rises.push(Rise { span, born: now }) }
+}
+
+fn Fx.add_burst(mut f: Fx, move text: str, at: Spot, now: u64) {
+    if f.still { return }
+    if f.bursts.len() == MAX_BURSTS { f.bursts.drop_front(1) }
+    f.bursts.push(Burst { text: move text, at, born: now })
+}

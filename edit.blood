@@ -1,0 +1,202 @@
+/// The editor without a window: a document, a selection, and one reducer over them.
+namespace bleed
+
+/// How many clusters of an erased selection fall apart.
+const SELECTION_BURSTS: u64 = 5
+
+@derive(Eq)
+pub enum Cmd {
+    /// Typed text. A run of these is one undo step per word.
+    Insert(str)
+    Newline
+    Paste(str)
+    Move { unit: ui.CaretUnit, right: bool, extend: bool }
+    Vertical { rows: u64, down: bool, extend: bool }
+    Delete { unit: ui.CaretUnit, right: bool }
+    SelectAll
+    /// Puts the caret at a byte offset, keeping the anchor when `extend`.
+    Place { at: u64, extend: bool }
+    SelectWord(u64)
+    Undo
+    Redo
+    /// Text an input method has not committed yet. Empty ends it.
+    Compose { text: str, caret: u64 }
+    Wrap(u64)
+}
+
+/// The newest undo step while more typing or erasing may still join it: `[lo, hi)` of the text
+/// before the step became `text`.
+struct Run { lo: u64, hi: u64, text: str }
+
+pub struct Editor {
+    pub doc: ui.doc.Document
+    pub sel: ui.doc.Selection = ui.doc.Selection {}
+    /// The column Up and Down aim for, kept while they repeat.
+    goal: Option<u64> = .None
+    run: Option<Run> = .None
+    /// The oldest step Redo holds was never undone by the user.
+    leftover: bool = false
+    pub pending: str = ""
+    pub pending_caret: u64 = 0
+    pub layout: Layout
+    pub fx: Fx = Fx {}
+}
+
+pub fn Editor.new(move text: str, cols: u64) -> Editor {
+    let layout = Layout.new(text, cols)
+    Editor { doc: ui.doc.Document.new(move text, ui.doc.HistoryLimit { edits: 10_000, bytes: 67_108_864 }), layout: move layout }
+}
+
+pub fn Editor.range(ed: Editor) -> (u64, u64) {
+    (std.num.min(ed.sel.anchor, ed.sel.caret), std.num.max(ed.sel.anchor, ed.sel.caret))
+}
+
+pub fn Editor.selected(ed: Editor) -> str {
+    let (lo, hi) = ed.range()
+    ed.doc.text()[lo..hi].clone()
+}
+
+priv fn Editor.caret_to(mut ed: Editor, at: u64, extend: bool) {
+    ed.sel = ui.doc.Selection { anchor: if extend { ed.sel.anchor } else { at }, caret: at }
+}
+
+/// Replaces `[lo, hi)` with `text` and puts the caret behind it. With `join` the edit becomes part
+/// of the newest undo step: `ui.doc` has no groups, so the step is undone and committed again
+/// with the edit in it.
+priv fn Editor.replace(mut ed: Editor, lo: u64, hi: u64, text: str, join: bool, now: u64) -> ui.doc.ByteSpan {
+    let step = Run { lo, hi, text: text.clone() }
+    let joined = false
+    if std.mem.replace(mut ed.run, .None) is .Some(run) {
+        if join && ed.doc.apply(ed.doc.rev(), .Undo) is .Some(_) {
+            joined = true
+            step = Run { lo: if text.is_empty() { lo } else { run.lo }, hi: run.hi, text: "${run.text}$text" }
+        }
+    }
+    let done = ed.doc.apply(ed.doc.rev(), .Replace { selection: ui.doc.Selection { anchor: step.lo, caret: step.hi }, text: step.text.clone() })
+    let delta = ui.doc.EditDelta { at: lo, deleted_len: hi - lo, inserted_len: text.len(), rev: ed.doc.rev() }
+    // `ui.doc` refuses a splice that changes nothing and so keeps the undone step for Redo.
+    ed.leftover = joined && done is .None
+    if done is .Some(d) {
+        if d.at == step.lo && d.deleted_len == step.hi - step.lo {
+            ed.run = .Some(move step)
+        } else if !joined {
+            delta = d
+        }
+    }
+    ed.adopt(delta, now)
+    ui.doc.ByteSpan { start: delta.at, end: delta.at + delta.inserted_len }
+}
+
+/// Brings everything that counts in bytes across a committed splice.
+priv fn Editor.adopt(mut ed: Editor, d: ui.doc.EditDelta, now: u64) {
+    ed.layout.edit(ed.doc.text(), d)
+    ed.fx.follow(d, now)
+    ed.caret_to(ui.doc.boundary(ed.doc.text(), d.at + d.inserted_len, .After), false)
+}
+
+/// Lets `[lo, hi)` fall apart: a few clusters spread over the first row of it.
+priv fn Editor.burst(mut ed: Editor, lo: u64, hi: u64, now: u64) {
+    let text = ed.doc.text()
+    let row = ed.layout.row_of(lo)
+    let end = std.num.min(hi, ed.layout.rows[row].end)
+    let marks: Vec<u64> = []
+    let p = lo
+    while p < end {
+        if text.byte(p) != ' ' && text.byte(p) != '\t' { marks.push(p) }
+        p = std.text.next_grapheme(text, p)
+    }
+    let n = std.num.min(marks.len(), SELECTION_BURSTS)
+    for i in 0..n {
+        let at = marks[i * marks.len() / n]
+        ed.fx.add_burst(text[at..std.text.next_grapheme(text, at)].clone(), ed.layout.spot(text, at), now)
+    }
+}
+
+priv fn Editor.erase(mut ed: Editor, unit: ui.CaretUnit, right: bool, now: u64) {
+    let (lo, hi) = ed.range()
+    let join = false
+    if lo == hi {
+        let to = ed.step(unit, right)
+        // At the edge of a row, Command+Backspace takes what a plain Backspace would.
+        if to == lo { to = ed.step(.Grapheme, right) }
+        if to == lo { return }
+        lo = std.num.min(lo, to)
+        hi = std.num.max(hi, to)
+        join = unit is .Grapheme && !right && ed.run is .Some(run) && run.text.is_empty() && run.lo == hi
+    }
+    ed.burst(lo, hi, now)
+    let _ = ed.replace(lo, hi, "", join, now)
+}
+
+priv fn Editor.insert(mut ed: Editor, text: str, join: bool, now: u64) {
+    let (lo, hi) = ed.range()
+    if lo < hi { ed.burst(lo, hi, now) }
+    let span = ed.replace(lo, hi, text, join, now)
+    ed.fx.add_rise(span, now)
+}
+
+/// Whether typing `text` now continues the word being typed.
+priv fn Editor.joins(ed: Editor, text: str) -> bool {
+    let .Some(run) = ed.run else { return false }
+    let (lo, hi) = ed.range()
+    if lo != hi || run.text.is_empty() || run.lo + run.text.len() != lo { return false }
+    text == " " || !run.text.ends_with(" ")
+}
+
+/// Where one step of the caret lands.
+priv fn Editor.step(ed: Editor, unit: ui.CaretUnit, right: bool) -> u64 {
+    let text = ed.doc.text()
+    if unit is .Line {
+        let row = ed.layout.row_of(ed.sel.caret)
+        return if right { ed.layout.row_end(text, row) } else { ed.layout.rows[row].start }
+    }
+    ui.edit_step(text, 0, text.len(), ed.sel.caret, right, unit)
+}
+
+priv fn Editor.vertical(mut ed: Editor, rows: u64, down: bool, extend: bool) {
+    let text = ed.doc.text()
+    let from = ed.layout.spot(text, ed.sel.caret)
+    let goal = ed.goal ?? from.col
+    let last = ed.layout.rows.len() - 1
+    let at = if down {
+        if from.row == last { text.len() } else { ed.layout.offset(text, std.num.min(from.row + rows, last), goal.to_f32()) }
+    } else {
+        if from.row == 0 { 0 } else { ed.layout.offset(text, from.row - std.num.min(rows, from.row), goal.to_f32()) }
+    }
+    ed.caret_to(at, extend)
+    ed.goal = .Some(goal)
+}
+
+pub fn Editor.apply(mut ed: Editor, move cmd: Cmd, now: u64) {
+    let types = cmd is .Insert(_) || cmd is .Delete { .. } || cmd is .Compose { .. } || cmd is .Wrap(_)
+    if !types { ed.run = .None }
+    if !(cmd is .Vertical { .. }) { ed.goal = .None }
+    if cmd is .Insert(_) { ed.pending = "" }
+    match move cmd {
+        .Insert(text) => { let join = ed.joins(text); ed.insert(text, join, now) }
+        .Newline => ed.insert("\n", false, now)
+        .Paste(text) => { ed.insert(text.replace("\r\n", "\n").replace("\r", "\n"), false, now); ed.run = .None }
+        .Move { unit, right, extend } => {
+            let (lo, hi) = ed.range()
+            let at = if unit is .Grapheme && !extend && lo < hi { if right { hi } else { lo } } else { ed.step(unit, right) }
+            ed.caret_to(at, extend)
+        }
+        .Vertical { rows, down, extend } => ed.vertical(rows, down, extend)
+        .Delete { unit, right } => ed.erase(unit, right, now)
+        .SelectAll => { ed.sel = ui.doc.Selection { anchor: 0, caret: ed.doc.len() } }
+        .Place { at, extend } => ed.caret_to(at, extend)
+        .SelectWord(at) => {
+            let (first, last) = ed.layout.line(ed.layout.row_of(at))
+            let start = ed.layout.rows[first].start
+            let (lo, hi) = ui.edit_run(ed.doc.text(), start, ed.layout.rows[last].end - start, at - start)
+            ed.sel = ui.doc.Selection { anchor: start + lo, caret: start + hi }
+        }
+        .Undo => { if ed.doc.apply(ed.doc.rev(), .Undo) is .Some(d) { ed.adopt(d, now) } }
+        .Redo => { if !(ed.leftover && ed.doc.redo_len() == 1) && ed.doc.apply(ed.doc.rev(), .Redo) is .Some(d) { ed.adopt(d, now) } }
+        .Compose { text, caret } => { ed.pending = move text; ed.pending_caret = caret }
+        .Wrap(cols) => { if cols != ed.layout.cols { ed.layout = Layout.new(ed.doc.text(), cols) } }
+    }
+    let at = ed.layout.spot(ed.doc.text(), ed.sel.caret)
+    ed.fx.caret_row.aim(at.row.to_f32(), now, ed.fx.still)
+    ed.fx.caret_col.aim(at.col.to_f32(), now, ed.fx.still)
+}

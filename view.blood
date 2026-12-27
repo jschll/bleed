@@ -1,0 +1,288 @@
+/// The editor in a window: where things are in points, what input means, and how a frame looks.
+namespace bleed
+
+const FONT_PT: f32 = 16.5
+const ROW: f32 = 26.0
+/// Also what keeps the first row clear of the traffic lights.
+const PAD: f32 = 28.0
+const NAME: str = "editor"
+
+pub enum Msg {
+    Edit(Cmd)
+    Copy
+    Cut
+    Paste
+    /// The pointer went down at a point of the window, or moved there while down.
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    Wheel { dy: f32, precise: bool }
+    /// The window's size, the width of one cell, and whether motion is reduced.
+    Fit { w: f32, h: f32, cell: f32, still: bool }
+    /// The next step of the self-driven run.
+    Beat(u64)
+}
+
+pub struct State {
+    pub ed: Editor
+    pub w: f32
+    pub h: f32
+    pub cell: f32 = 10.0
+    pub scroll: Ease = Ease {}
+    /// The first byte in sight, which a resize keeps in sight.
+    top: u64 = 0
+    dragging: bool = false
+}
+
+pub fn State.new(move text: str, w: f32, h: f32) -> State { State { ed: Editor.new(move text, 60), w, h } }
+
+pub fn font() -> ui.Font { ui.Font.sized(FONT_PT, ui.FACE_MONO) }
+
+/// The height the text can be seen in.
+priv fn State.room(s: State) -> f32 { std.f32.max(s.h - 2.0 * PAD, ROW) }
+
+/// Scrolls to `y`, no further than the text goes.
+priv fn State.scroll_to(mut s: State, y: f32, now: u64, still: bool) {
+    let end = std.f32.max(s.ed.layout.rows.len().to_f32() * ROW - s.room(), 0.0)
+    s.scroll.aim(std.f32.clamp(y, 0.0, end), now, still)
+    s.top = s.ed.layout.rows[(s.scroll.to / ROW).to_u64()].start
+}
+
+/// Whether the caret's row will be fully in sight once scrolling rests.
+priv fn State.sees_caret(s: State) -> bool {
+    let y = s.ed.fx.caret_row.to * ROW - s.scroll.to
+    y >= 0.0 && y + ROW <= s.room()
+}
+
+priv fn State.show_caret(mut s: State, now: u64) {
+    let y = s.ed.fx.caret_row.to * ROW
+    s.scroll_to(std.f32.max(std.f32.min(s.scroll.to, y), y + ROW - s.room()), now, s.ed.fx.still)
+}
+
+/// The caret offset under a point of the window.
+priv fn State.offset(s: State, x: f32, y: f32, now: u64) -> u64 {
+    let row = std.f32.max((y - PAD + s.scroll.at(now)) / ROW, 0.0).to_u64()
+    s.ed.layout.offset(s.ed.doc.text(), std.num.min(row, s.ed.layout.rows.len() - 1), (x - PAD) / s.cell)
+}
+
+pub fn State.apply(mut s: State, move cmd: Cmd, now: u64) {
+    s.ed.apply(move cmd, now)
+    s.show_caret(now)
+}
+
+/// Everything but the clipboard and the self-driven run, which need the host.
+pub fn State.on(mut s: State, move msg: Msg, now: u64) {
+    match move msg {
+        .Edit(cmd) => s.apply(move cmd, now)
+        .Press { x, y, clicks, extend } => {
+            let at = s.offset(x, y, now)
+            // A hand that trembles during a double click must not shrink the word again.
+            s.dragging = clicks < 2
+            s.apply(if clicks < 2 { .Place { at, extend } } else { .SelectWord(at) }, now)
+        }
+        .Drag { x, y } => { let at = s.offset(x, y, now); s.apply(.Place { at, extend: true }, now) }
+        .Release => { s.dragging = false }
+        .Wheel { dy, precise } => s.scroll_to(s.scroll.to + dy, now, precise || s.ed.fx.still)
+        .Fit { w, h, cell, still } => {
+            let follow = s.sees_caret()
+            let top = s.top
+            s.w = w
+            s.h = h
+            s.cell = cell
+            // The caret does not glide through a resize.
+            s.ed.fx.still = true
+            s.ed.apply(.Wrap(std.num.max(((w - 2.0 * PAD) / cell).to_u64(), 1)), now)
+            s.scroll_to(s.ed.layout.row_of(top).to_f32() * ROW, now, true)
+            // Rows start at other bytes now. Taking the new one would creep up with every step of a drag.
+            s.top = top
+            if follow { s.show_caret(now) }
+            s.ed.fx.still = still
+        }
+        .Copy | .Cut | .Paste | .Beat(_) => {}
+    }
+}
+
+priv fn key_msg(key: ui.KeyIn, mods: ui.Mods, page: u64) -> Option<Msg> {
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => return .Some(.Edit(.Move { unit, right, extend }))
+        .Delete { unit, right } => return .Some(.Edit(.Delete { unit, right }))
+        .SelectAll => return .Some(.Edit(.SelectAll))
+        .Undo => return .Some(.Edit(.Undo))
+        .Redo => return .Some(.Edit(.Redo))
+        .Copy => return .Some(.Copy)
+        .Cut => return .Some(.Cut)
+        .Paste => return .Some(.Paste)
+        .Pass => {}
+    }
+    if mods.ctrl { return .None }
+    // Command goes to an end of the text, further than any text has rows.
+    let rows: u64 = if mods.cmd { std.u32.MAX_U64 } else { 1 }
+    match key {
+        .Up => .Some(.Edit(.Vertical { rows, down: false, extend: mods.shift }))
+        .Down => .Some(.Edit(.Vertical { rows, down: true, extend: mods.shift }))
+        .PageUp => .Some(.Edit(.Vertical { rows: page, down: false, extend: mods.shift }))
+        .PageDown => .Some(.Edit(.Vertical { rows: page, down: true, extend: mods.shift }))
+        _ if mods.cmd => .None
+        .Space => .Some(.Edit(.Insert(" ")))
+        .Enter => .Some(.Edit(.Newline))
+        .Tab => .Some(.Edit(.Insert("\t")))
+        _ => .None
+    }
+}
+
+priv fn State.reply(s: State, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let page = std.num.max((s.room() / ROW).to_u64(), 2) - 1
+    let msg: Option<Msg> = match e.kind {
+        .Text { text } => .Some(.Edit(.Insert(text.clone())))
+        .Composing { text, caret } => .Some(.Edit(.Compose { text: text.clone(), caret }))
+        .Key { key, .. } => key_msg(key, e.mods, page)
+        .Down { button, clicks } => if button is .Left { .Some(.Press { x: e.x, y: e.y, clicks, extend: e.mods.shift }) } else { .None }
+        .Move => if s.dragging { .Some(.Drag { x: e.x, y: e.y }) } else { .None }
+        .Up { .. } | .Cancel => .Some(.Release)
+        .Wheel { dy, precise, .. } => .Some(.Wheel { dy, precise })
+        _ => .None
+    }
+    if move msg is .Some(m) { .Send(move m) } else { .Pass }
+}
+
+/// Neighbouring clusters drawn as one run of text.
+@derive(Copy, Eq, Show)
+pub struct Piece { pub start: u64, pub end: u64, pub cells: u64, pub born: u64 = 0 }
+
+/// Cuts a row into the runs that rise together. A cluster outside the Latin, Greek and Cyrillic
+/// blocks stands alone: its glyph may come from another font and must not shift the cells after it.
+pub fn pieces(ed: Editor, row: Row, now: u64) -> Vec<Piece> {
+    let text = ed.doc.text()
+    let out: Vec<Piece> = []
+    let alone = true
+    let p = row.start
+    while p < row.end {
+        let next = std.text.next_grapheme(text, p)
+        let born: u64 = 0
+        for r in ed.fx.rises { if r.span.start <= p && p < r.span.end && secs(now, r.born) < RISE_S { born = r.born } }
+        let wide = cells(text, p, next)
+        let odd = next - p > 2 || text.byte(p) == '\t'
+        let last = out.len()
+        if alone || odd || out[last - 1].born != born {
+            out.push(Piece { start: p, end: next, cells: wide, born })
+        } else {
+            out[last - 1].end = next
+            out[last - 1].cells += wide
+        }
+        alone = odd
+        p = next
+    }
+    out
+}
+
+/// A spot inside its container.
+priv fn at(x: f32, y: f32) -> ui.Box { ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } } }
+
+priv fn draw_row(s: State, i: u64, now: u64, mut v: ui.View<Msg>) {
+    let text = s.ed.doc.text()
+    let row = s.ed.layout.rows[i]
+    let (lo, hi) = s.ed.range()
+    let from = std.num.max(lo, row.start)
+    let to = std.num.min(hi, row.end)
+    let newline = lo <= row.end && hi > row.end && text.byte(row.end) == '\n'
+    if from < to || newline {
+        let x = width(text, row.start, from).to_f32() * s.cell
+        // A selected newline shows as half a cell.
+        let w = (width(text, from, to).to_f32() + if newline { 0.5 } else { 0.0 }) * s.cell
+        v.col("selection", at(x, 0.0)) { v =>
+            v.rect("bar", ui.Box { w: .Fixed(w), h: .Fixed(ROW), style: v.style(ui.Style { bg: .Some(ui.Theme.dark().accent.with_alpha(0.3)) }) })
+        }
+    }
+    v.row("text", ui.Box { h: .Fixed(ROW) }) { v =>
+        let n: u64 = 0
+        for p in pieces(s.ed, row, now) {
+            let w = p.cells.to_f32() * s.cell
+            let (below, opacity): (f32, f32) = if p.born > 0 { rise(now, p.born) } else { (0.0, 1.0) }
+            v.col_ix(n, ui.Box { w: .Fixed(w), h: .Fixed(ROW + below * ROW), pad: at(0.0, below * ROW).pad }) { v =>
+                // The spare cell keeps the host from cutting a glyph wider than its cells.
+                v.text_box("run", text[p.start..p.end], .Fixed(w + s.cell), .Fixed(ROW), v.style(ui.Style { font: font(), opacity, skip_text_measure: true }))
+            }
+            n += 1
+        }
+    }
+}
+
+priv fn draw_bursts(s: State, top: f32, now: u64, mut v: ui.View<Msg>) {
+    let ink = ui.Theme.dark().text
+    for b in s.ed.fx.bursts {
+        let (up, opacity) = ghost(now, b.born)
+        let y = top + b.at.row.to_f32() * ROW - up
+        if opacity > 0.0 && y > 0.0 {
+            v.col("ghost${b.born}.${b.at.col}", at(PAD + b.at.col.to_f32() * s.cell, y)) { v =>
+                v.text_box("glyph", b.text, .Fixed(3.0 * s.cell), .Fixed(ROW), v.style(ui.Style { font: font(), opacity, skip_text_measure: true }))
+            }
+        }
+    }
+    v.canvas("shards", ui.Size { w: s.w, h: s.h }) { c, _ =>
+        for b in s.ed.fx.bursts {
+            for k in 0..SHARDS {
+                let p = shard(now, b.born + b.at.col, k, s.cell, ROW)
+                if p.alpha > 0.0 {
+                    let x = PAD + b.at.col.to_f32() * s.cell + p.x
+                    let y = top + b.at.row.to_f32() * ROW + p.y
+                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + p.size, y), ui.canvas.StrokeStyle { width: p.size, ink: ink.with_alpha(p.alpha) })
+                }
+            }
+        }
+    }
+}
+
+/// The caret as it glides, in the window. Spaces may hang over the edge, the caret stops there.
+pub fn State.caret(s: State, now: u64) -> (f32, f32) {
+    (std.f32.min(PAD + s.ed.fx.caret_col.at(now) * s.cell, s.w - PAD), PAD + s.ed.fx.caret_row.at(now) * ROW - s.scroll.at(now))
+}
+
+/// Where an input method hangs its panel: at the caret's resting place.
+pub fn State.ime(s: State) -> ui.ImeCursor {
+    let y = PAD + s.ed.fx.caret_row.to * ROW - s.scroll.to
+    ui.ImeCursor.at(ui.Rect.new(PAD + s.ed.fx.caret_col.to * s.cell, y, 2.0, ROW), 0, 0)
+}
+
+priv fn draw_caret(s: State, now: u64, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let (x, y) = s.caret(now)
+    if y < 0.0 { return }
+    let pending = s.ed.pending
+    if !pending.is_empty() {
+        let w = std.text.str_width(pending).to_f32() * s.cell
+        v.col("pending", at(x, y)) { v =>
+            v.text_box("text", pending, .Fixed(w), .Fixed(ROW - 3.0), v.style(ui.Style { font: font(), bg: .Some(t.bg), skip_text_measure: true }))
+            v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.text) }) })
+        }
+        x += width(pending, 0, std.num.min(s.ed.pending_caret, pending.len())).to_f32() * s.cell
+    }
+    v.col("caret", at(x, y + 3.0)) { v =>
+        v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(20.0), style: v.style(ui.Style { bg: .Some(t.accent) }) })
+    }
+}
+
+pub fn State.draw(s: State, mut v: ui.View<Msg>) {
+    let now = v.now_ns
+    // Asks for the next frame while something moves: a spring whose target never holds still.
+    let moving = s.ed.fx.moving(now) || s.scroll.moving(now)
+    let _ = v.spring("frames", if moving { (now % 997).to_f32() + 1.0 } else { 0.0 }, FRAMES)
+    let scroll = s.scroll.at(now)
+    let first = (scroll / ROW).to_u64()
+    let last = std.num.min(first + (s.h / ROW).to_u64() + 2, s.ed.layout.rows.len())
+    v.stack(NAME, ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Theme.dark().bg) }) }) { v =>
+        // `PAD` is taller than a row, so the topmost row in sight never starts above the window.
+        v.col("rows", at(PAD, PAD + first.to_f32() * ROW - scroll)) { v =>
+            for i in first..last {
+                v.stack_ix(i, ui.Box { h: .Fixed(ROW) }) { v => draw_row(s, i, now, mut v) }
+            }
+        }
+        draw_bursts(s, PAD - scroll, now, mut v)
+        draw_caret(s, now, mut v)
+        if scroll > 0.0 {
+            v.rect("lid", ui.Box { h: .Fixed(PAD - 2.0), style: v.style(ui.Style { bg: .Some(ui.Theme.dark().bg) }) })
+        }
+    }
+    v.on_input() { move e => s.reply(move e) }
+}
+
+const FRAMES: motion.Token = motion.Token { enter: motion.Spring { duration: 0.01, bounce: 0.0 }, exit: motion.Spring { duration: 0.01, bounce: 0.0 } }

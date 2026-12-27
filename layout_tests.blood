@@ -1,0 +1,53 @@
+namespace bleed.layout_tests
+
+priv fn shown(text: str, cols: u64) -> Vec<str> {
+    let l = bleed.Layout.new(text, cols)
+    let out: Vec<str> = []
+    for r in l.rows { out.push(text[r.start..r.end].clone()) }
+    out
+}
+
+test "words move down whole, long words break, spaces hang" {
+    assert shown("eins zwei drei", 9) == ["eins zwei ", "drei"]
+    assert shown("eins zweidrei", 8) == ["eins ", "zweidrei"]
+    assert shown("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    assert shown("ab abcdefgh x", 4) == ["ab ", "abcd", "efgh ", "x"]
+    assert shown("a\n\nb\n", 9) == ["a", "", "b", ""]
+    assert shown("", 9) == [""]
+}
+
+test "columns count cells" {
+    let text = "ä🙂日b"
+    let l = bleed.Layout.new(text, 20)
+    assert l.spot(text, text.len()) == bleed.Spot { row: 0, col: 6 }
+    assert shown("日本日本", 5) == ["日本", "日本"]
+}
+
+test "every caret offset survives the way to a spot and back" {
+    let text = "Grüße an alle 🙂 und ein sehrlangeswort👩‍👩‍👧 dazu\n\nzweite Zeile  mit Lücken \n"
+    for cols in 3..24u64 {
+        let l = bleed.Layout.new(text, cols)
+        let at: u64 = 0
+        loop {
+            let s = l.spot(text, at)
+            assert l.offset(text, s.row, s.col.to_f32()) == at
+            if at == text.len() { break }
+            at = std.text.next_grapheme(text, at)
+        }
+    }
+}
+
+test "following random edits equals wrapping afresh" (seed: u64) {
+    let doc = ui.doc.Document.new("eins zwei drei\nvier fünf 🙂 sechs\n\nsieben", ui.doc.HistoryLimit {})
+    let l = bleed.Layout.new(doc.text(), 9)
+    let bits = seed * 7919 + 13
+    let pieces = ["a", " ", "\n", "wort ", "langeswort", "x\ny z\n", "🙂", ""]
+    for _i in 0..200u64 {
+        bits = (bits * 48271 + 11) % 2147483647
+        let lo = ui.doc.boundary(doc.text(), bits % (doc.len() + 1), .Before)
+        let hi = ui.doc.boundary(doc.text(), lo + bits / 7 % 9, .After)
+        let edit = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: lo, caret: hi }, text: pieces[bits / 97 % 8].clone() }
+        if doc.apply(doc.rev(), edit) is .Some(d) { l.edit(doc.text(), d) }
+        assert l.rows == bleed.Layout.new(doc.text(), 9).rows
+    }
+}

@@ -1,0 +1,38 @@
+/// The values PLAN.md fixes, at fixed times. Expected numbers are worked out from the plan.
+namespace bleed.fx_tests
+
+const MS: u64 = 1_000_000
+const BORN: u64 = 1_000_000_000
+
+priv fn near(got: (f32, f32), a: f32, b: f32) -> bool { (got.0 - a).abs() < 0.002 && (got.1 - b).abs() < 0.002 }
+
+test "a typed cluster rises an eighth of a row in 138 ms" {
+    assert near(bleed.rise(BORN, BORN), 0.125, 0.15)
+    assert near(bleed.rise(BORN + 69_250_000, BORN), 0.00654, 0.95550)
+    assert bleed.rise(BORN + 135 * MS, BORN).0 > 0.0
+    assert near(bleed.rise(BORN + 139 * MS, BORN), 0.0, 1.0)
+}
+
+test "an erased cluster drifts up and fades" {
+    assert near(bleed.ghost(BORN, BORN), 0.0, 0.46864)
+    assert near(bleed.ghost(BORN + 200 * MS, BORN), 1.2, 0.12510)
+    assert near(bleed.ghost(BORN + 420 * MS, BORN), 2.52, 0.0)
+}
+
+test "splinters leave at 60 % speed and 55 % opacity and are gone after 460 ms" {
+    let far: f32 = 0.0
+    let bright: f32 = 0.0
+    for b in 0..200u64 {
+        for k in 0..7u64 {
+            let born = BORN + b * 1009
+            let start = bleed.shard(born, born, k, 10.0, 26.0)
+            let later = bleed.shard(born + 200 * MS, born, k, 10.0, 26.0)
+            far = std.f32.max(far, (later.x - start.x).abs())
+            bright = std.f32.max(bright, start.alpha)
+            assert bleed.shard(born + 460 * MS, born, k, 10.0, 26.0).alpha == 0.0
+        }
+    }
+    // 17 pt/s * 0.6 * 0.2 s, and (1.1 * 0.923)^2 * 0.55.
+    assert far > 1.95 && far <= 2.041
+    assert bright > 0.54 && bright <= 0.568
+}

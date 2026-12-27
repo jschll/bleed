@@ -1,0 +1,179 @@
+namespace bleed.view_tests
+
+const MS: u64 = 1_000_000
+
+/// A window without a host: input goes through `ui`'s routing to the state, frames to a fake shell.
+priv struct Rig { scene: ui.Scene<bleed.Msg>, shell: ui.FakeShell = ui.FakeShell {}, state: bleed.State, now: u64 = 1_000_000_000 }
+
+priv fn open(text: str) -> Rig {
+    let rig = Rig { scene: ui.Scene.open<bleed.Msg>(256, 256.0, 160.0), state: bleed.State.new(text.clone(), 256.0, 160.0) }
+    // 20 columns, 4 rows.
+    rig.state.on(.Fit { w: 256.0, h: 160.0, cell: 10.0, still: false }, 0)
+    frame(mut rig, 0)
+    input(mut rig, .Focus { id: ui.key("editor") })
+    rig
+}
+
+priv fn input(mut rig: Rig, ev: ui.Input) {
+    let now = rig.now
+    rig.scene.input_with(mut rig.state, ev, { s, mut v => s.draw(mut v) }, { mut s, move m, move c => s.on(move m, now); c })
+}
+
+/// Lets `ms` pass and draws, as a display refresh would. Tells whether the next refresh is wanted.
+priv fn frame(mut rig: Rig, ms: u64) -> bool {
+    rig.now += ms * MS
+    input(mut rig, .Tick { now_ns: rig.now })
+    let _ = rig.scene.step_with(rig.state, mut rig.shell, ui.OutlineText {}, { s, mut v => s.draw(mut v) })
+    rig.scene.wants_frame_now()
+}
+
+priv fn key(mut rig: Rig, key: ui.KeyIn, mods: ui.Mods) { input(mut rig, .Key { key, mods }) }
+
+test "keys reach the document" {
+    let rig = open("")
+    input(mut rig, .Commit { text: "ü" })
+    key(mut rig, .Space, ui.Mods {})
+    input(mut rig, .Commit { text: "@" })
+    key(mut rig, .Enter, ui.Mods {})
+    input(mut rig, .Commit { text: "x" })
+    key(mut rig, .Up, ui.Mods {})
+    key(mut rig, .End, ui.Mods { shift: true })
+    assert rig.state.ed.doc.text() == "ü @\nx" && rig.state.ed.selected() == " @"
+    key(mut rig, .Backspace, ui.Mods {})
+    key(mut rig, .Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert rig.state.ed.doc.text() == "ü @\nx"
+    key(mut rig, .Char { ch: 'a' }, ui.Mods { cmd: true })
+    assert rig.state.ed.selected() == "ü @\nx"
+}
+
+test "a dead key shows and then becomes one letter" {
+    let rig = open("")
+    input(mut rig, .Commit { text: "a" })
+    input(mut rig, .Preedit { text: "´", cursor_start: 2, cursor_end: 2 })
+    assert rig.state.ed.pending == "´" && rig.state.ed.doc.text() == "a"
+    input(mut rig, .Commit { text: "é", composed: true })
+    assert rig.state.ed.pending == "" && rig.state.ed.doc.text() == "aé"
+}
+
+test "the pointer places, drags and picks words" {
+    let rig = open("eins zwei\ndrei")
+    input(mut rig, .Down { x: 28.0 + 21.0, y: 28.0 + 30.0 })
+    assert rig.state.ed.sel == ui.doc.Selection { anchor: 12, caret: 12 }
+    let _ = frame(mut rig, 10)
+    input(mut rig, .Move { x: 28.0 + 51.0, y: 28.0 + 5.0 })
+    assert rig.state.ed.selected() == "zwei\ndr"
+    input(mut rig, .Up { x: 28.0 + 51.0, y: 28.0 + 5.0 })
+    let _ = frame(mut rig, 10)
+    input(mut rig, .Move { x: 28.0, y: 28.0 })
+    assert rig.state.ed.selected() == "zwei\ndr"
+    let _ = frame(mut rig, 1000)
+    for _i in 0..2 {
+        input(mut rig, .Down { x: 28.0 + 11.0, y: 28.0 + 5.0 })
+        input(mut rig, .Up { x: 28.0 + 11.0, y: 28.0 + 5.0 })
+    }
+    assert rig.state.ed.selected() == "eins"
+}
+
+test "frames come while something moves and stop after it" {
+    let rig = open("")
+    while frame(mut rig, 7) {}
+    input(mut rig, .Commit { text: "a" })
+    let _ = frame(mut rig, 0)
+    for _i in 0..15 { assert frame(mut rig, 7) }
+    let rest: u64 = 0
+    while frame(mut rig, 7) { rest += 1; assert rest < 60 }
+    let shown = rig.shell.presented
+    for _i in 0..10 { assert !frame(mut rig, 7) }
+    assert rig.shell.presented == shown
+}
+
+test "the view follows the caret and the wheel, and only draws the rows in sight" {
+    let text = ""
+    for i in 0..1000u64 { text.push("zeile $i\n") }
+    let rig = open(text)
+    let _ = frame(mut rig, 0)
+    let runs = rig.shell.runs
+    assert runs < 10
+    key(mut rig, .Down, ui.Mods { cmd: true })
+    let _ = frame(mut rig, 1000)
+    assert rig.state.ed.sel.caret == text.len()
+    assert rig.state.scroll.at(rig.now) == 1001.0 * 26.0 - 104.0
+    input(mut rig, .Wheel { x: 50.0, y: 50.0, dy: -100000.0, precise: true })
+    let _ = frame(mut rig, 0)
+    assert rig.state.scroll.at(rig.now) == 0.0 && rig.shell.runs == runs
+}
+
+test "a resize wraps again and keeps the caret" {
+    let rig = open("eins zwei drei vier")
+    key(mut rig, .End, ui.Mods {})
+    rig.state.on(.Fit { w: 156.0, h: 160.0, cell: 10.0, still: false }, rig.now)
+    assert rig.state.ed.layout.rows.len() == 2 && rig.state.ed.sel.caret == 19
+    assert !rig.state.ed.fx.moving(rig.now)
+}
+
+test "only rising clusters and foreign glyphs leave the plain run" {
+    let ed = bleed.Editor.new("ab 🙂 cd", 40)
+    let now = 1000 * MS
+    ed.apply(.Place { at: 1, extend: false }, now)
+    ed.apply(.Insert("ü"), now)
+    let row = ed.layout.rows[0]
+    let cut = bleed.pieces(ed, row, now + 10 * MS)
+    assert cut.map({ p => ed.doc.text()[p.start..p.end].clone() }) == ["a", "ü", "b ", "🙂", " cd"]
+    assert cut[1].born == now && cut[3].cells == 2
+    assert bleed.pieces(ed, row, now + 200 * MS).len() == 3
+}
+
+priv fn bars(mut rig: Rig, anchor: u64, caret: u64) -> u64 {
+    rig.state.on(.Edit(.Place { at: anchor, extend: false }), rig.now)
+    rig.scene.invalidate()
+    let _ = frame(mut rig, 1000)
+    let plain = rig.shell.quads
+    rig.state.on(.Edit(.Place { at: caret, extend: true }), rig.now)
+    rig.scene.invalidate()
+    let _ = frame(mut rig, 1000)
+    // A bar counts twice: its container and itself.
+    (rig.shell.quads - plain) / 2
+}
+
+test "a selection marks its own rows only, and an empty line it crosses" {
+    // Rows: "eins zwei drei vier " and "fuenf", then an empty one and "x".
+    let rig = open("eins zwei drei vier fuenf\n\nx")
+    assert rig.state.ed.layout.rows.len() == 4
+    assert bars(mut rig, 20, 25) == 1
+    assert bars(mut rig, 15, 25) == 2
+    assert bars(mut rig, 20, 27) == 2
+}
+
+test "an erased letter leaves seven splinters" {
+    let rig = open("ab")
+    key(mut rig, .End, ui.Mods {})
+    let _ = frame(mut rig, 1000)
+    assert rig.shell.strokes == 0
+    key(mut rig, .Backspace, ui.Mods {})
+    let _ = frame(mut rig, 10)
+    // The fake shell counts each stroke as declared and as painted.
+    assert rig.shell.strokes == 2 * 7
+}
+
+test "a resize keeps the text in sight, and follows the caret only when it was in sight" {
+    let text = ""
+    for i in 0..200u64 { text.push("zeile $i ist lang genug zum umbrechen\n") }
+    let rig = open(text)
+    rig.state.on(.Wheel { dy: 100.0 * 26.0, precise: true }, rig.now)
+    let top = rig.state.ed.layout.rows[100].start
+    for w in 0..40u64 {
+        rig.state.on(.Fit { w: 256.0 + (w % 20).to_f32() * 10.0, h: 160.0, cell: 10.0, still: false }, rig.now)
+        let row = (rig.state.scroll.to / 26.0).to_u64()
+        assert row == rig.state.ed.layout.row_of(top)
+    }
+    key(mut rig, .Down, ui.Mods { cmd: true })
+    rig.state.on(.Fit { w: 156.0, h: 160.0, cell: 10.0, still: false }, rig.now)
+    let y = rig.state.ed.fx.caret_row.to * 26.0 - rig.state.scroll.to
+    assert y >= 0.0 && y <= 104.0 - 26.0
+}
+
+test "spaces past the edge do not push the caret out of the window" {
+    let rig = open("")
+    for _i in 0..60 { key(mut rig, .Space, ui.Mods {}) }
+    assert rig.state.caret(rig.now + 1000 * MS).0 <= 256.0 - 2.0
+}
