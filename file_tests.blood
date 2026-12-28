@@ -125,6 +125,21 @@ test "typing without a pause is written every ten seconds" {
     }
 }
 
+test "a timer that comes a little early writes all the same" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let s = window("")
+        for i in 0..20 { write(mut s, "a", 5 * S + i * S / 2) }
+        // Still moving, so only the ten seconds are up.
+        s.on(.Wheel { dy: 1.0, precise: true }, 15 * S - 20_000_000)
+        assert s.file.disk.due() == .Some(15 * S)
+        // The same time again would not bring the timer back.
+        let _ = s.tend(mut d, .Due, 15 * S - 10_000_000)
+        assert drafts().contains("a".repeat(20)) && s.file.disk.due() is .None
+    }
+}
+
 test "losing the focus and closing write at once" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
         let d = bleed.Drafts.new("/drafts")

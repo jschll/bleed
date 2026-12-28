@@ -15,6 +15,9 @@ const PAUSE: u64 = 1_000_000_000
 const LONGEST: u64 = 10_000_000_000
 /// After this long without a move, a write cannot hold up a frame.
 const QUIET: u64 = 400_000_000
+/// How much too early a timer may come. It never comes twice for the same time, so waiting for the
+/// rest would be waiting forever.
+const EARLY: u64 = 50_000_000
 const BOM: [u8; 3] = [0xef, 0xbb, 0xbf]
 
 /// How the text stands against the disk. `due` is when it will be written next. Without one, all
@@ -401,7 +404,7 @@ pub fn State.open(mut s: State, mut d: Drafts, path: str) needs { std.sys.Fs } {
 pub fn State.tend(mut s: State, mut d: Drafts, move msg: Msg, now: u64) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Clock, Meta } {
     // The write takes a few milliseconds, which would show while something glides.
     let rest = std.num.min(s.scroll.since + QUIET, s.unsaved + LONGEST)
-    if msg is .Due && now < rest {
+    if msg is .Due && now + EARLY < rest {
         s.file.disk = s.file.disk.with_due(.Some(rest))
         return false
     }
