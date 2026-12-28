@@ -1,0 +1,635 @@
+namespace bleed.file_tests
+
+const S: u64 = 1_000_000_000
+
+/// A disk without room: what is there can be read, nothing can be written.
+layer std.sys.Fs.Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "") }
+    ..
+}
+
+priv fn window(text: str) -> bleed.State {
+    let s = bleed.State.new(text.clone(), 256.0, 160.0)
+    s.on(.Fit { w: 256.0, h: 160.0, cell: 10.0, still: true }, 0)
+    s
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+/// Types `text` at the end.
+priv fn write(mut s: bleed.State, text: str, now: u64) {
+    s.on(.Edit(.Place { at: s.ed.doc.len(), extend: false }), now)
+    s.on(.Edit(.Insert(text.clone())), now)
+}
+
+priv fn drafts() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("/drafts") ?? [] { out.push(std.sys.Fs.read_text("/drafts/${e.name}") ?? "?") }
+    out
+}
+
+priv fn back(text: str, base: [u8]) -> str { std.text.from_utf8(bleed.encode(text, base)) ?? "not UTF-8" }
+
+test "bytes nobody edited come back as they were" {
+    for raw in ["", "\u{feff}", "a", "a\nb\n", "a\r\nb\r\n", "\u{feff}a\r\nb", "a\r\nb\nc\r\n", "a\n\r\n\nb", "\r\n", "a\rb\r\r\nc", "ü\r\n🙂\n"] {
+        let text = bleed.decode(raw)?
+        assert !text.contains("\r\n") && !text.starts_with("\u{feff}")
+        assert back(text, raw) == raw
+    }
+    assert (try bleed.decode([0xff, 0xfe, 0x41, 0])) is .Err(_)
+}
+
+test "an edit changes its own line only, and new lines end like most others" {
+    assert back("a\nX\nc\n", "a\r\nb\r\nc\r\n") == "a\r\nX\r\nc\r\n"
+    assert back("a\nb\nX\nc\nd\n", "a\r\nb\nc\r\nd\r\n") == "a\r\nb\nX\r\nc\r\nd\r\n"
+    assert back("a\nb\nX\nc\nd\n", "a\nb\r\nc\nd\n") == "a\nb\r\nX\nc\nd\n"
+    assert back("b\n", "\u{feff}a\n") == "\u{feff}b\n"
+    assert back("", "\u{feff}a\r\n") == "\u{feff}"
+}
+
+test "a carriage return inside a line does not make the file grow" {
+    for (text, base) in [("a\rb\r\nc", "a\rb\rc"), ("\u{feff}x", "\u{feff}x"), ("a\r\nb", "a\r\nb")] {
+        let once = back(text, base)
+        assert back(text, once) == once && once.len() <= text.len() + 3
+    }
+}
+
+test "whatever is edited, the bytes read as the text again" (seed: u64) {
+    let bits = seed * 7919 + 13
+    let parts = ["a", "\n", "\r\n", "ü", "\n\n", "b\r\n", "🙂"]
+    let base = if seed % 2 == 0 { "\u{feff}" } else { "" }
+    let other = ""
+    for i in 0..60u64 {
+        bits = (bits * 48271 + 11) % 2147483647
+        base.push(parts[bits / 97 % 7])
+        if bits % 5 > 0 { other.push(parts[bits / 97 % 7]) }
+        if bits % 7 == 0 { other.push(parts[i % 7]) }
+    }
+    let text = bleed.decode(other)?
+    assert bleed.decode(bleed.encode(text, base))? == text
+}
+
+test "an edit is written a second after the last one, and only an edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "a\r\n")?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        assert s.title() == "n.md" && s.file.disk is .Clean && s.file.disk.due() is .None
+        write(mut s, "b", 5 * S)
+        write(mut s, "c", 6 * S)
+        assert s.file.disk == .Edited(7 * S)
+        let _ = s.tend(mut d, .Due, 7 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "a\r\nbc" && s.file.disk is .Clean && drafts().is_empty()
+        // Back to what the file holds is no edit.
+        write(mut s, "x", 8 * S)
+        s.on(.Edit(.Undo), 8 * S)
+        provide { std.sys.Fs.Full } { assert s.tend(mut d, .Due, 9 * S) == false && s.file.disk is .Clean }
+        provide { std.sys.Fs.Full } { assert s.tend(mut d, .Close, 9 * S) }
+    }
+}
+
+test "a write waits until the view rests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let s = window("")
+        write(mut s, "a", 5 * S)
+        s.on(.Wheel { dy: 1.0, precise: true }, 6 * S - 1)
+        let _ = s.tend(mut d, .Due, 6 * S)
+        assert drafts().is_empty()
+        let .Some(due) = s.file.disk.due() else { fail std.NotFound {} }
+        assert due > 6 * S && due < 7 * S
+        let _ = s.tend(mut d, .Due, due)
+        assert drafts().contains("a")
+    }
+}
+
+test "typing without a pause is written every ten seconds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let s = window("")
+        for i in 0..20 { write(mut s, "a", 5 * S + i * S / 2) }
+        s.on(.Wheel { dy: 1.0, precise: true }, 15 * S - 1)
+        assert s.file.disk.due() == .Some(15 * S)
+        // A try that fails starts the wait again, so not every key tries.
+        provide { std.sys.Fs.Full } { assert s.tend(mut d, .Due, 15 * S) == false }
+        write(mut s, "b", 15 * S)
+        assert s.file.disk.due() == .Some(16 * S)
+        let _ = s.tend(mut d, .Due, 16 * S)
+        assert drafts().contains("${"a".repeat(20)}b")
+        write(mut s, "c", 60 * S)
+        assert s.file.disk.due() == .Some(61 * S)
+    }
+}
+
+test "losing the focus and closing write at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "a")?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        let _ = s.tend(mut d, .Focus(true), S)
+        write(mut s, "b", 2 * S)
+        // The size of the window comes as the same message.
+        let _ = s.tend(mut d, .Focus(true), 2 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "a"
+        assert !s.tend(mut d, .Focus(false), 2 * S) && std.sys.Fs.read_text("/n.md")? == "ab"
+        write(mut s, "c", 3 * S)
+        assert s.tend(mut d, .Close, 3 * S) && std.sys.Fs.read_text("/n.md")? == "abc"
+    }
+}
+
+test "a missing file opens empty and comes with the first save" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        std.sys.Fs.make_dir_all("/dir")?
+        let s = window("alt")
+        s.open(mut d, "/dir/n.md")
+        assert s.ed.doc.text() == "" && s.title() == "n.md"
+        assert s.tend(mut d, .Close, S) && !std.sys.Fs.exists("/dir/n.md")?
+        let _ = s.tend(mut d, .Save, S)
+        assert std.sys.Fs.read_text("/dir/n.md")? == ""
+    }
+}
+
+priv fn refusal(path: str) -> str needs { std.sys.Fs } {
+    match try bleed.File.read(path) { .Ok(_) => "", .Err(r) => r.why.clone() }
+}
+
+test "what is no text file is refused and stays as it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        std.sys.Fs.write("/bin.md", [0xff, 0xfe, 0x41, 0])?
+        std.sys.Fs.make_dir_all("/dir")?
+        assert refusal("/bin.md") == "Is not UTF-8 text" && refusal("/dir") == "Is a folder"
+        assert refusal("/none/n.md") == "Its folder does not exist" && refusal("") != ""
+        let s = window("alt")
+        s.open(mut d, "/bin.md")
+        assert s.ed.doc.text() == "alt" && s.title() == "Untitled" && s.message() == "Not opened: Is not UTF-8 text"
+        write(mut s, "x", S)
+        assert s.message() == ""
+        assert s.tend(mut d, .Close, S) && std.sys.Fs.read("/bin.md")? == [0xff, 0xfe, 0x41, 0]
+    }
+}
+
+test "a text without a file is a draft until it is saved as one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let s = window("")
+        assert s.tend(mut d, .Close, 0) && drafts().is_empty()
+        write(mut s, "# Eins: zwei\n", S)
+        // The panel is cancelled.
+        let _ = s.tend(mut d, .Save, S)
+        assert drafts().contains("# Eins: zwei\n") && s.title() == "Untitled"
+        assert ui.desktop.MemoryDesktopCtrl.save_calls()[0].default_name == .Some("Eins- zwei.md")
+        write(mut s, "x", 2 * S)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/none/n.md"))
+        let _ = s.tend(mut d, .Save, 2 * S)
+        assert s.title() == "Untitled" && s.message() == "Not saved: No such file or directory"
+        assert drafts().contains("# Eins: zwei\nx")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/n.md"))
+        let _ = s.tend(mut d, .Save, 2 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "# Eins: zwei\nx" && drafts().is_empty()
+        assert s.title() == "n.md" && s.message() == "" && s.file.disk is .Clean
+    }
+}
+
+test "an emptied draft is gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let s = window("")
+        write(mut s, "a", S)
+        let _ = s.tend(mut d, .Due, 2 * S)
+        assert drafts().contains("a")
+        // Someone tidies up.
+        std.sys.Fs.remove_tree("/drafts")?
+        write(mut s, "b", 2 * S)
+        assert s.tend(mut d, .Due, 3 * S) == false && drafts().contains("ab")
+        s.on(.Edit(.Delete { unit: .Grapheme, right: false }), 3 * S)
+        s.on(.Edit(.Delete { unit: .Grapheme, right: false }), 3 * S)
+        assert s.tend(mut d, .Close, 3 * S) && drafts().is_empty()
+    }
+}
+
+test "windows share out the drafts, newest first" {
+    provide { std.sys.Host, bleed.Meta } {
+        std.test.with_temp_dir("bleed") { dir =>
+            for text in ["alt", "neu"] {
+                let gone = bleed.Drafts.new(dir)
+                defer gone.close()
+                let s = window("")
+                write(mut s, text, S)
+                let _ = s.sync(mut gone, .Clock, S)
+                if text == "alt" { sh("touch -t 202001010000 '$dir'/*.md")? }
+            }
+            let a = bleed.Drafts.new(dir)
+            defer a.close()
+            let b = bleed.Drafts.new(dir)
+            defer b.close()
+            let c = bleed.Drafts.new(dir)
+            defer c.close()
+            assert a.newest() == .Some("neu") && b.newest() == .Some("alt") && c.newest() is .None
+            // Going on with a draft writes the same one.
+            let s = window("neu")
+            write(mut s, "er", S)
+            let _ = s.sync(mut a, .Clock, S)
+            a.release()
+            assert c.newest() == .Some("neuer")
+        }?
+    }
+}
+
+test "the file of someone else is not overwritten before the user agrees" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "eins")?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        write(mut s, " meins", S)
+        put("/n.md", "eins fremdes")?
+        // The first save finds the change and says so.
+        let _ = s.tend(mut d, .Save, S)
+        assert std.sys.Fs.read_text("/n.md")? == "eins fremdes" && s.message().contains("Changed on disk")
+        write(mut s, "!", 2 * S)
+        let _ = s.tend(mut d, .Due, 3 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "eins fremdes" && drafts().contains("eins meins!")
+        assert s.tend(mut d, .Close, 3 * S)
+        let _ = s.tend(mut d, .Save, 3 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "eins meins!" && s.message() == "" && drafts().is_empty()
+    }
+}
+
+test "the user agrees to nothing the window has not told about" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "eins")?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        write(mut s, " meins", S)
+        put("/n.md", "zwei fremd")?
+        // A held key asks again and again.
+        for i in 0..50u64 { let _ = s.tend(mut d, .Save, S + i * S / 10) }
+        assert std.sys.Fs.read_text("/n.md")? == "zwei fremd"
+        // A third version, and none at all, are news each.
+        put("/n.md", "drei, auch fremd")?
+        let _ = s.tend(mut d, .Save, 20 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "drei, auch fremd" && drafts().contains("eins meins")
+        std.sys.Fs.remove("/n.md")?
+        let _ = s.tend(mut d, .Save, 30 * S)
+        assert !std.sys.Fs.exists("/n.md")? && s.message().contains("Deleted on disk")
+        put("/n.md", "vier")?
+        let _ = s.tend(mut d, .Save, 40 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "vier" && s.message().contains("Changed on disk")
+        let _ = s.tend(mut d, .Save, 41 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "eins meins" && s.message() == "" && drafts().is_empty()
+    }
+}
+
+/// Someone else writes the file or the draft while bleed writes its own version beside it.
+layer std.sys.Fs.Racer: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write("/n.md", std.bytes.of_str("eben geschrieben"))?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "a change during the write is not overwritten" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        for there in [true, false] {
+            let d = bleed.Drafts.new("/drafts")
+            defer d.close()
+            if there { put("/n.md", "eins")? } else { std.sys.Fs.remove("/n.md")? }
+            let s = window("")
+            s.open(mut d, "/n.md")
+            write(mut s, "+", S)
+            provide { std.sys.Fs.Racer } { let _ = s.tend(mut d, .Close, S) }
+            assert std.sys.Fs.read_text("/n.md")? == "eben geschrieben" && s.message().contains("Changed on disk")
+            assert drafts().contains(if there { "eins+" } else { "+" })
+        }
+    }
+}
+
+test "a draft someone removed is written again before the window closes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        for conflict in [false, true] {
+            let d = bleed.Drafts.new("/drafts")
+            defer d.close()
+            let s = window("")
+            put("/n.md", "")?
+            if conflict { s.open(mut d, "/n.md") }
+            write(mut s, "meins", S)
+            if conflict { put("/n.md", "fremd")? }
+            let _ = s.tend(mut d, .Due, 2 * S)
+            std.sys.Fs.remove_tree("/drafts")?
+            provide { std.sys.Fs.Full } { assert !s.tend(mut d, .Close, 3 * S) }
+            assert s.tend(mut d, .Close, 4 * S) && drafts().contains("meins")
+        }
+    }
+}
+
+test "a draft opened as a file is not overwritten by the window that holds it" {
+    provide { std.sys.Host, ui.desktop.Host.Memory, bleed.Meta } {
+        std.test.with_temp_dir("bleed") { dir =>
+            put("$dir/1.md", "alt")?
+            let a = bleed.Drafts.new(dir)
+            defer a.close()
+            let s = window("")
+            s.open(mut a, "$dir/1.md")
+            let b = bleed.Drafts.new(dir)
+            defer b.close()
+            let t = window(b.newest() ?? "")
+            write(mut s, " vonA", S)
+            assert s.sync(mut a, .Clock, S) && std.sys.Fs.read_text("$dir/1.md")? == "alt vonA"
+            write(mut t, " vonB", S)
+            assert t.sync(mut b, .Clock, S) && std.sys.Fs.read_text("$dir/1.md")? == "alt vonA"
+            assert sh("cat '$dir'/??*.md")? == "alt vonB"
+            // Emptying it removes the own draft only. Saving onto a draft keeps the file.
+            t.save_as(mut b, "$dir/1.md")
+            assert t.message() == "" && std.sys.Fs.read_text("$dir/1.md")? == "alt vonB" && sh("ls '$dir'")? == "1.md\n"
+        }?
+    }
+}
+
+test "a text saved onto its own draft stays" {
+    provide { std.sys.Host, bleed.Meta } {
+        std.test.with_temp_dir("bleed") { dir =>
+            let d = bleed.Drafts.new(dir)
+            defer d.close()
+            put("$dir/1.md", "alt")?
+            let s = window(d.newest() ?? "")
+            write(mut s, "+", S)
+            s.save_as(mut d, "$dir/1.md")
+            assert std.sys.Fs.read_text("$dir/1.md")? == "alt+" && s.title() == "1.md"
+        }?
+    }
+}
+
+test "a conflict whose draft cannot be written says both" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "eins")?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        write(mut s, "+", S)
+        put("/n.md", "fremd")?
+        provide { std.sys.Fs.Full } { assert !s.tend(mut d, .Close, S) }
+        assert s.message() == "Changed on disk. Draft not saved: No space left on device"
+        assert s.tend(mut d, .Close, 3 * S) && s.message() == "Changed on disk. ⌘S overwrites it."
+    }
+}
+
+test "a conflict is told beside whatever else the window has to say" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "eins")?
+        std.sys.Fs.write("/bin.md", [0xff, 0xfe])?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        write(mut s, "+", S)
+        put("/n.md", "fremd")?
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/bin.md"]))
+        let _ = s.tend(mut d, .Open, S)
+        assert s.message() == "Changed on disk. ⌘S overwrites it. Not opened: Is not UTF-8 text"
+    }
+}
+
+test "a letter still being composed is written on close" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let s = window("")
+        s.on(.Edit(.Compose { text: "かな", caret: 6 }), S)
+        assert s.tend(mut d, .Close, S) && drafts().contains("かな")
+    }
+}
+
+test "a deleted file is written again only when the user asks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "eins")?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        std.sys.Fs.remove("/n.md")?
+        let _ = s.tend(mut d, .Focus(true), S)
+        assert s.message().contains("Deleted on disk") && !std.sys.Fs.exists("/n.md")? && drafts().contains("eins")
+        // It comes back by itself.
+        put("/n.md", "eins")?
+        let _ = s.tend(mut d, .Focus(false), S)
+        assert s.message() == "" && drafts().is_empty()
+        std.sys.Fs.remove("/n.md")?
+        let _ = s.tend(mut d, .Due, S)
+        let _ = s.tend(mut d, .Save, 2 * S)
+        assert std.sys.Fs.read_text("/n.md")? == "eins" && s.message() == "" && drafts().is_empty()
+    }
+}
+
+test "a change on disk is taken over in one undo step" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let lines = ""
+        for i in 0..50u64 { lines.push("zeile $i\n") }
+        put("/n.md", lines)?
+        let s = window("")
+        s.open(mut d, "/n.md")
+        assert !(s.ed.doc.undo_len() > 0)
+        s.on(.Edit(.Place { at: lines.find("zeile 30")? + 3, extend: false }), S)
+        let shown = s.ed.fx.caret_row.to * 26.0 - s.scroll.to
+        let theirs = "vorn\n\n$lines".replace("zeile 40\n", "")
+        put("/n.md", theirs)?
+        let _ = s.tend(mut d, .Focus(true), 2 * S)
+        assert s.ed.doc.text() == theirs && s.file.disk is .Clean && s.message() == ""
+        let letter = theirs.find("zeile 30")? + 3
+        assert s.ed.sel.caret + 9 > letter && s.ed.sel.caret < letter + 9
+        assert (s.ed.fx.caret_row.to * 26.0 - s.scroll.to - shown).abs() <= 53.0
+        s.on(.Edit(.Undo), 3 * S)
+        assert s.ed.doc.text() == lines && s.ed.doc.undo_len() == 0
+        let _ = s.tend(mut d, .Due, 4 * S)
+        assert std.sys.Fs.read_text("/n.md")? == lines
+    }
+}
+
+test "someone else's change leaves the caret at its letter" {
+    let text = "eins\nzwei\ndrei"
+    let cases: Vec<(str, u64)> = [("eins\nzwei\ndrei\nvier", 14), ("null\neins\nzwei\ndrei", 19), ("eins\nzwei\nvier", 14), ("e\u{301}ins\nzwei\ndrei", 16), ("", 0)]
+    for (theirs, at) in cases {
+        let s = window(text)
+        s.on(.Edit(.Place { at: 14, extend: false }), 0)
+        s.reload(theirs, 0)
+        assert s.ed.doc.text() == theirs && s.ed.sel.caret == at
+    }
+}
+
+test "a failed write says so, keeps a draft and goes on trying" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        std.sys.Fs.make_dir_all("/usb")?
+        let s = window("")
+        s.open(mut d, "/usb/n.md")
+        write(mut s, "a", S)
+        // Neither the file nor the draft: the window must stay.
+        provide { std.sys.Fs.Full } { assert !s.tend(mut d, .Close, S) }
+        assert s.message() == "Not saved: No space left on device"
+        assert s.file.disk.due() == .Some(2 * S)
+        // The folder is gone, but there is room for the draft.
+        std.sys.Fs.remove_tree("/usb")?
+        assert s.tend(mut d, .Close, 2 * S) && s.message() == "Not saved: No such file or directory" && drafts().contains("a")
+        std.sys.Fs.make_dir_all("/usb")?
+        let _ = s.tend(mut d, .Focus(true), 3 * S)
+        assert std.sys.Fs.read_text("/usb/n.md")? == "a" && s.message() == "" && drafts().is_empty()
+    }
+}
+
+test "a draft that cannot be written keeps the window open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        let s = window("")
+        write(mut s, "a", S)
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/n.md"]))
+        provide { std.sys.Fs.Full } {
+            assert !s.tend(mut d, .Close, S) && s.message() == "Draft not saved: No space left on device"
+            let _ = s.tend(mut d, .Open, S)
+            assert s.ed.doc.text() == "a" && ui.desktop.MemoryDesktopCtrl.open_calls().is_empty()
+        }
+        assert s.tend(mut d, .Close, 2 * S) && s.message() == "" && drafts().contains("a")
+    }
+}
+
+test "opening another file leaves the first one safe and out of reach of undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, bleed.Meta } {
+        let d = bleed.Drafts.new("/drafts")
+        defer d.close()
+        put("/n.md", "neu")?
+        let s = window("")
+        write(mut s, "alt", S)
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/n.md"]))
+        let _ = s.tend(mut d, .Open, S)
+        assert s.ed.doc.text() == "neu" && s.title() == "n.md" && drafts().contains("alt")
+        s.on(.Edit(.Undo), S)
+        assert s.ed.doc.text() == "neu" && s.file.disk is .Clean
+        // The draft is free for another window.
+        let other = bleed.Drafts.new("/drafts")
+        defer other.close()
+        assert other.newest() == .Some("alt")
+    }
+}
+
+priv fn sh(line: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Process.run(std.sys.Command { args: ["-c", line.clone()], ..std.sys.command("/bin/sh") })?.stdout.clone()
+}
+
+test "a write replaces the file whole and keeps what belongs to it" {
+    provide { std.sys.Host, bleed.Meta } {
+        std.test.with_temp_dir("bleed") { dir =>
+            let d = bleed.Drafts.new("$dir/drafts")
+            defer d.close()
+            sh("cd '$dir' && printf alt > n.md && chmod 664 n.md && xattr -w com.apple.metadata:_kMDItemUserTags rot n.md && touch -t 202001010000 n.md && touch -t 202101010000 n.md && ln -s n.md link.md && ln -s new.md dangling.md")?
+            let born = sh("stat -f %B '$dir/n.md'")?
+            let reader = std.sys.Fs.open("$dir/n.md", .Read)?
+            defer std.sys.Fs.close_quiet(move reader)
+            let s = window("")
+            s.open(mut d, "$dir/link.md")
+            let _ = s.sync(mut d, .User, S)
+            // Asked to save a text without edits.
+            assert sh("stat -f %m '$dir/n.md'")? == sh("date -j -f %Y%m%d%H%M%S 20210101000000 +%s")?
+            write(mut s, "+", S)
+            assert s.sync(mut d, .Clock, S) && s.title() == "link.md"
+            assert std.sys.Fs.read_text("$dir/n.md")? == "alt+" && std.sys.Fs.lstat("$dir/link.md")?.kind is .Symlink
+            // Whoever still has the old file open sees no half of the new one.
+            let old = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_some(reader, mut old)?
+            assert old.to_str()? == "alt"
+            assert sh("stat -f %Lp '$dir/n.md'")? == "664\n" && sh("stat -f %B '$dir/n.md'")? == born
+            assert sh("xattr -p com.apple.metadata:_kMDItemUserTags '$dir/n.md'")? == "rot\n"
+            s.open(mut d, "$dir/dangling.md")
+            write(mut s, "x", S)
+            let _ = s.sync(mut d, .Clock, S)
+            assert std.sys.Fs.read_text("$dir/new.md")? == "x" && std.sys.Fs.lstat("$dir/dangling.md")?.kind is .Symlink
+            assert sh("ls -A '$dir'")? == "dangling.md\nlink.md\nn.md\nnew.md\n"
+        }?
+    }
+}
+
+test "a file that must not be written is not replaced, and drafts are private" {
+    provide { std.sys.Host, bleed.Meta } {
+        std.test.with_temp_dir("bleed") { dir =>
+            let d = bleed.Drafts.new("$dir/drafts")
+            defer d.close()
+            sh("cd '$dir' && printf alt > n.md && chmod 444 n.md")?
+            let s = window("")
+            s.open(mut d, "$dir/n.md")
+            write(mut s, "+", S)
+            assert s.sync(mut d, .Clock, S) && s.message() == "Not saved: Permission denied"
+            assert std.sys.Fs.read_text("$dir/n.md")? == "alt"
+            assert sh("cat '$dir'/drafts/*.md && stat -f %Lp '$dir'/drafts/*.md")? == "alt+600\n"
+        }?
+    }
+}
+
+test "a file that must not be deleted is left without litter" {
+    provide { std.sys.Host, bleed.Meta } {
+        std.test.with_temp_dir("bleed") { dir =>
+            let d = bleed.Drafts.new("$dir/drafts")
+            defer d.close()
+            sh("cd '$dir' && printf alt > n.md && chmod +a 'everyone deny delete' n.md")?
+            let s = window("")
+            s.open(mut d, "$dir/n.md")
+            write(mut s, "+", S)
+            provide { std.sys.Fs.Full } { assert !s.sync(mut d, .Clock, S) }
+            let kept = s.sync(mut d, .Clock, S)
+            let left = sh("ls -A '$dir' && chmod -N '$dir/n.md'")?
+            assert kept && s.message().starts_with("Not saved: ") && left == "drafts\nn.md\n"
+            assert std.sys.Fs.read_text("$dir/n.md")? == "alt"
+        }?
+    }
+}
+
+test "a change of the same length is seen" {
+    provide { std.sys.Host, bleed.Meta } {
+        std.test.with_temp_dir("bleed") { dir =>
+            let d = bleed.Drafts.new("$dir/drafts")
+            defer d.close()
+            put("$dir/n.md", "alt")?
+            let s = window("")
+            s.open(mut d, "$dir/n.md")
+            sh("printf neu > '$dir/n.md'")?
+            let _ = s.sync(mut d, .Clock, S)
+            assert s.ed.doc.text() == "neu"
+            // The same bytes again are no change.
+            write(mut s, "er", S)
+            sh("touch -t 202001010000 '$dir/n.md'")?
+            let _ = s.sync(mut d, .Clock, S)
+            assert std.sys.Fs.read_text("$dir/n.md")? == "neuer" && s.message() == ""
+        }?
+    }
+}
+
+test "a name for the file comes from the first heading, else the first line" {
+    assert bleed.suggested_name("") == "Untitled.md"
+    assert bleed.suggested_name("\n- [x] **Milch** kaufen\nzwei") == "Milch kaufen.md"
+    assert bleed.suggested_name("Vorspann\n\n## Der *Titel*\n# Mehr") == "Der Titel.md"
+    assert bleed.suggested_name("# ../a/b") == "-a-b.md"
+}
+
+test "the arguments" {
+    assert bleed.start([]) == .Edit("") && bleed.start(["n.md"]) == .Edit("n.md")
+    assert bleed.start(["--help"]) is .Help && bleed.start(["--auto"]) is .Auto
+    let wrongs: Vec<Vec<str>> = [["a", "b"], ["-x"], ["--auto", "n.md"], [""]]
+    for wrong in wrongs { assert bleed.start(wrong) is .Wrong }
+}

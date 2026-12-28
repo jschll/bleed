@@ -1,4 +1,9 @@
 #import <AppKit/AppKit.h>
+#import <copyfile.h>
+#import <signal.h>
+#import <sys/acl.h>
+#import <sys/stat.h>
+#import <sys/time.h>
 
 uint64_t bleed_reduce_motion(void) {
     return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0;
@@ -8,6 +13,36 @@ uint64_t bleed_reduce_motion(void) {
 // ignores the replacement range AppKit sends with it.
 void bleed_repeat_held_keys(void) {
     [NSUserDefaults.standardUserDefaults registerDefaults:@{ @"ApplePressAndHoldEnabled": @NO }];
+}
+
+// Closes the window as Cmd+Q does, so the last edits are written: Ctrl+C or the end of the terminal
+// session that `bleed` was started from.
+void bleed_quit_on_signals(void) {
+    static dispatch_source_t sources[3];
+    const int signals[] = { SIGINT, SIGTERM, SIGHUP };
+    for (int i = 0; i < 3; i++) {
+        // Ignored already, by `nohup` for one.
+        if (signal(signals[i], SIG_IGN) == SIG_IGN) continue;
+        sources[i] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, signals[i], 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sources[i], ^{ [NSApp terminate:nil]; });
+        dispatch_resume(sources[i]);
+    }
+}
+
+void bleed_copy_meta(const char *from, const char *to) {
+    struct stat st;
+    copyfile(from, to, NULL, COPYFILE_METADATA);
+    if (stat(from, &st)) return;
+    // A file is never younger than its last change, so this sets the creation date too.
+    struct timeval born = { st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec / 1000 };
+    utimes(to, (struct timeval[]){ born, born });
+    utimes(to, NULL);
+}
+
+void bleed_unlock(const char *path) {
+    acl_t none = acl_init(0);
+    acl_set_file(path, ACL_TYPE_EXTENDED, none);
+    acl_free(none);
 }
 
 enum { LEFT = 1, RIGHT = 2, TOP = 4, BOTTOM = 8 };

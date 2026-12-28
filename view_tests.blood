@@ -317,6 +317,38 @@ test "a long text replaced by a short code block draws at once" {
     assert rig.shell.runs > 0
 }
 
+test "a message shows below the text while there is a reason for it" {
+    let rig = open("a")
+    let plain = drawn(rig).len()
+    rig.state.file.disk = .Conflict { gone: false, due: .None }
+    rig.scene.invalidate()
+    let _ = frame(mut rig, 0)
+    let all = drawn(rig)
+    let line = all.filter { d => d.text.contains("Changed on disk") }
+    // The caret's row always ends above it.
+    assert all.len() == plain + 1 && line.len() == 1 && line[0].y >= 160.0 - 28.0
+    rig.state.file.disk = .Clean
+    rig.scene.invalidate()
+    let _ = frame(mut rig, 0)
+    assert drawn(rig).len() == plain
+}
+
+/// What a key with Command asks for.
+priv fn asked(mut rig: Rig, ch: u32, shift: bool) -> str {
+    rig.state.notice = ""
+    rig.scene.input_with(mut rig.state, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true, shift } }, { s, mut v => s.draw(mut v) }, { mut s, move m, move c =>
+        s.notice = if m is .Save { "save" } else if m is .Open { "open" } else { "else" }
+        c
+    })
+    rig.state.notice.clone()
+}
+
+test "Command S saves and Command O opens" {
+    let rig = open("a")
+    assert asked(mut rig, 's', false) == "save" && asked(mut rig, 'o', false) == "open"
+    assert asked(mut rig, 's', true) == "" && asked(mut rig, 'k', false) == ""
+}
+
 test "any edit can be drawn at any moment" (seed: u64) {
     let rig = open("# a\n```\nb\n```\n")
     let bits = seed * 7919 + 13

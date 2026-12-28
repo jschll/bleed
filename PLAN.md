@@ -35,6 +35,14 @@ Am 2026-12-27 im Prototyp abgenommen. Grundlage sind die Standardeffekte von
   liefert. Von den Zeilen darüber zählt nur, ob ein Codeblock offen ist. Der ganze Text wird dafür nur
   neu gelesen, wenn eine Änderung eine Zeile mit ``` oder ~~~ berührt
   oder das Ende eines Listenpunkts mit Codeblock.
+- `file.blood` hält fest, wie der Text zur Festplatte steht (`Disk`: Entwurf, gleich, bearbeitet, Konflikt,
+  fehlgeschlagen). `Disk.act` entscheidet ohne Zugriff auf die Platte, was zu tun ist, `State.sync` führt es über
+  `std.sys.Fs` aus. Was seine Datei nicht aufnehmen kann, wird zum Entwurf.
+- Geschrieben wird im UI-Thread. 1 MB dauert mit Sperre gegen Stromausfall (`SyncMode.Ordered`) etwa 5 ms. Der Autosave
+  wartet deshalb, bis sich 0,4 s nichts bewegt hat.
+- Ob sich die Datei geändert hat, wird bei Fokuswechsel und vor jedem Schreiben geprüft: erst Größe, Zeit und Inode,
+  bei einem Unterschied der Inhalt.
+- Einen Entwurf hält das Fenster, das seine Sperrdatei (`.<name>.lock`) gesperrt hat.
 - Blood ist auf 0.0.24 festgelegt, die Version des Prototyps.
 
 ## Schritte
@@ -45,7 +53,8 @@ Am 2026-12-27 im Prototyp abgenommen. Grundlage sind die Standardeffekte von
    „Bewegung reduzieren“ wird beachtet.
 3. Markdown (gebaut): Überschriften, fett, kursiv, durchgestrichen, Code, Listen, Aufgaben, Links, Zitate.
    Offen: Codeblöcke in Zitaten.
-4. Dateien: Öffnen, Sichern, Autosave, `bleed notiz.md` im Terminal.
+4. Dateien (gebaut): Öffnen, Sichern, Autosave, Entwürfe, `bleed notiz.md` im Terminal.
+   Offen: Ein Entwurf aus einem Konflikt kennt seine Datei nicht mehr.
 5. Abnahme: 10.000 Zeilen bei mindestens 120 fps.
 
 Nicht in v1: Tabs, Dateibaum, Export, Plugins, Tippgeräusche.

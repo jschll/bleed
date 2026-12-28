@@ -181,6 +181,35 @@ priv fn Editor.vertical(mut ed: Editor, rows: u64, down: bool, extend: bool) {
     ed.goal = .Some(goal)
 }
 
+/// Where a place in the text is after someone else's splice `d`: with the same letter, or as near as can be.
+/// `text` is the text after it.
+pub fn moved(text: str, at: u64, d: ui.doc.EditDelta) -> u64 {
+    if at <= d.at { return at }
+    if at >= d.at + d.deleted_len { return at - d.deleted_len + d.inserted_len }
+    ui.doc.boundary(text, std.num.min(at, d.at + d.inserted_len), .Before)
+}
+
+/// Makes the text `text` in one undo step, without animation. The caret stays about where it was.
+pub fn Editor.reload(mut ed: Editor, text: str, now: u64) -> ui.doc.EditDelta {
+    let old = ed.doc.to_str()
+    let same = std.bytes.common_prefix_len(old, text)
+    let lo = ui.doc.boundary(old, same, .Before)
+    let hi = old.len()
+    let end = text.len()
+    while hi > same && end > same && old.byte(hi - 1) == text.byte(end - 1) { hi -= 1; end -= 1 }
+    hi = ui.doc.boundary(old, hi, .After)
+    let sel = ed.sel
+    let _ = ed.replace(lo, hi, text[lo..text.len() - (old.len() - hi)].clone(), false, now)
+    ed.run = .None
+    ed.goal = .None
+    let delta = ui.doc.EditDelta { at: lo, deleted_len: hi - lo, inserted_len: text.len() + hi - lo - old.len(), rev: ed.doc.rev() }
+    ed.sel = ui.doc.Selection { anchor: moved(text, sel.anchor, delta), caret: moved(text, sel.caret, delta) }
+    let at = ed.layout.spot(ed.doc.text(), ed.sel.caret)
+    ed.fx.caret_row.aim(at.row.to_f32(), now, true)
+    ed.fx.caret_x.aim(at.x, now, true)
+    delta
+}
+
 pub fn Editor.apply(mut ed: Editor, move cmd: Cmd, now: u64) {
     let types = cmd is .Insert(_) || cmd is .Delete { .. } || cmd is .Compose { .. } || cmd is .Wrap(_)
     if !types { ed.run = .None }

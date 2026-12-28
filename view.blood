@@ -26,6 +26,13 @@ pub enum Msg {
     Wheel { dy: f32, precise: bool }
     /// The window's size, the width of one cell, and whether motion is reduced.
     Fit { w: f32, h: f32, cell: f32, still: bool }
+    Save
+    Open
+    Close
+    /// The window got the keyboard focus or lost it.
+    Focus(bool)
+    /// It is time to write.
+    Due
     /// The next step of the self-driven run.
     Beat(u64)
 }
@@ -41,6 +48,12 @@ pub struct State {
     /// The first byte in sight, which a resize keeps in sight.
     top: u64 = 0
     dragging: bool = false
+    pub file: File = File {}
+    /// Why the last thing the user asked for did not happen. Gone with the next edit.
+    pub notice: str = ""
+    pub focused: bool = false
+    /// When the oldest edit was made that is not on the disk, or was last tried.
+    unsaved: u64 = 0
 }
 
 pub fn State.new(move text: str, w: f32, h: f32) -> State { State { ed: Editor.new(move text, 60), w, h } }
@@ -94,11 +107,33 @@ priv fn State.offset(s: State, x: f32, y: f32, now: u64) -> u64 {
 }
 
 pub fn State.apply(mut s: State, move cmd: Cmd, now: u64) {
+    let rev = s.ed.doc.rev()
     s.ed.apply(move cmd, now)
+    if s.ed.doc.rev() != rev {
+        if s.file.disk.due() is .None { s.unsaved = now }
+        s.file.disk = s.file.disk.with_due(.Some(std.num.min(now + PAUSE, s.unsaved + LONGEST)))
+        s.notice = ""
+    }
     s.show_caret(now)
 }
 
-/// Everything but the clipboard and the self-driven run, which need the host.
+/// Shows another file from its top, with nothing to undo.
+pub fn State.load(mut s: State, move file: File, move text: str) {
+    s.ed = Editor { fx: Fx { still: s.ed.fx.still }, ..Editor.new(move text, s.ed.layout.cols) }
+    s.scroll = Ease {}
+    s.top = 0
+    s.notice = ""
+    s.file = file
+}
+
+/// Takes over what someone else made of the text. Caret and view stay with the lines they were at.
+pub fn State.reload(mut s: State, text: str, now: u64) {
+    let part = s.scroll.to - s.ed.layout.row_of(s.top).to_f32() * ROW
+    s.top = moved(text, s.top, s.ed.reload(text, now))
+    s.scroll_to(s.ed.layout.row_of(s.top).to_f32() * ROW + part, now, true)
+}
+
+/// Everything but the clipboard, the disk and the self-driven run, which need the host.
 pub fn State.on(mut s: State, move msg: Msg, now: u64) {
     match move msg {
         .Edit(cmd) => s.apply(move cmd, now)
@@ -126,7 +161,7 @@ pub fn State.on(mut s: State, move msg: Msg, now: u64) {
             if follow { s.show_caret(now) }
             s.ed.fx.still = still
         }
-        .Copy | .Cut | .Paste | .Beat(_) => {}
+        .Copy | .Cut | .Paste | .Save | .Open | .Close | .Focus(_) | .Due | .Beat(_) => {}
     }
 }
 
@@ -150,6 +185,8 @@ priv fn key_msg(key: ui.KeyIn, mods: ui.Mods, page: u64) -> Option<Msg> {
         .Down => .Some(.Edit(.Vertical { rows, down: true, extend: mods.shift }))
         .PageUp => .Some(.Edit(.Vertical { rows: page, down: false, extend: mods.shift }))
         .PageDown => .Some(.Edit(.Vertical { rows: page, down: true, extend: mods.shift }))
+        .Char('s') if mods.cmd && !mods.shift && !mods.opt => .Some(.Save)
+        .Char('o') if mods.cmd && !mods.shift && !mods.opt => .Some(.Open)
         _ if mods.cmd => .None
         .Space => .Some(.Edit(.Insert(" ")))
         .Enter => .Some(.Edit(.Newline))
@@ -355,6 +392,14 @@ pub fn State.draw(s: State, mut v: ui.View<Msg>) {
         draw_caret(s, now, mut v)
         if scroll > 0.0 {
             v.rect("lid", ui.Box { h: .Fixed(PAD - 2.0), style: v.style(ui.Style { bg: .Some(ui.Theme.dark().bg) }) })
+        }
+        let message = s.message()
+        if !message.is_empty() {
+            v.col("message", at(0.0, s.h - PAD)) { v =>
+                v.col("strip", ui.Box { h: .Fill, pad: at(PAD, 6.0).pad, style: v.style(ui.Style { bg: .Some(code_ground()) }) }) { v =>
+                    v.text("text", message, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(ui.Theme.dark().text) }))
+                }
+            }
         }
     }
     v.on_input() { move e => s.reply(move e) }

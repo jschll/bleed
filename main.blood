@@ -7,12 +7,13 @@ extern service Mac {
     fn reduce_motion() -> u64 = "bleed_reduce_motion"
     fn repeat_held_keys() = "bleed_repeat_held_keys"
     fn resize_live() = "bleed_resize_live"
+    fn quit_on_signals() = "bleed_quit_on_signals"
 }
 
 /// The bold, italic and bold italic of `ui.FACE_MONO`.
 const FACES: [str; 3] = [".AppleSystemUIFontMonospaced-Bold", ".AppleSystemUIFontMonospaced-RegularItalic", ".AppleSystemUIFontMonospaced-BoldItalic"]
 
-/// What `bleed auto` types, erases and pastes on its own, one step per beat.
+/// What `bleed --auto` types, erases and pastes on its own, one step per beat.
 priv fn beat(mut s: State, n: u64, now: u64) -> bool {
     let typing = "# Blood tippt weich\n\nJeder **Anschlag** landet *sanft*, auch `im Code` und über den Umbruch hinweg: grüne Äpfel 🙂.\n\n## Liste\n- [x] tippen\n- [ ] sichern\n\n### Zitat\n> Siehe [Metalterm](https://github.com/pioner92/metalterm).\n\n"
     let block = "```sh\nblood build -o bleed   # **kein** Markdown\n```\n1. ~~gestern~~ ***heute***\n"
@@ -45,7 +46,37 @@ priv fn beat(mut s: State, n: u64, now: u64) -> bool {
     step < 130
 }
 
-priv fn update(host: u64, mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { ui.WindowHost } {
+const USAGE: str = """
+    Usage: bleed [FILE]
+
+    Opens FILE, which the first save creates if it is not there. Without FILE, bleed brings back
+    the newest draft that is not open in another window.
+
+      --help   Show this help
+
+    """
+
+@derive(Eq, Show)
+pub enum Start {
+    Help
+    Wrong
+    /// Types on its own and leaves the disk alone.
+    Auto
+    Edit(str)
+}
+
+/// What the arguments ask for. `Edit` has an empty path without a file.
+pub fn start(args: Vec<str>) -> Start {
+    if args.is_empty() { return .Edit("") }
+    if args.len() > 1 { return .Wrong }
+    match args[0] {
+        "--help" => .Help
+        "--auto" => .Auto
+        a => if a.is_empty() || a.starts_with("-") { .Wrong } else { .Edit(a.clone()) }
+    }
+}
+
+priv fn update(host: u64, mut s: State, mut d: Drafts, move msg: Msg, mut c: ui.Cmds<Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, Meta } {
     let now = std.perf.now_ns()
     match move msg {
         .Copy => { if s.ed.sel.anchor != s.ed.sel.caret { let _ = ui.engine.host_clipboard_write(host, s.ed.selected()) } }
@@ -56,54 +87,89 @@ priv fn update(host: u64, mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) need
         }
         .Paste => { if ui.engine.host_clipboard_read(host) is .Some(text) { s.apply(.Paste(text), now) } }
         .Beat(n) => { if beat(mut s, n, now) { c.after(std.time.millis(45), .Beat(n + 1)) } else { c.quit() } }
+        m if m is .Save | .Open => {
+            let opens = m is .Open
+            let _ = s.tend(mut d, m, now)
+            // The panel may have hidden what the window says about a conflict.
+            if opens { s.file.told_at = std.perf.now_ns() }
+            // A closed panel does not give the keyboard back.
+            let _ = ui.WindowHost.set_visible(host, 1)
+        }
+        m if m is .Close | .Focus(_) | .Due => { if s.tend(mut d, m, now) { c.quit() } }
         m => s.on(move m, now)
     }
 }
 
-pub fn main() -> u8 {
-    let auto = provide { std.sys.Host } { std.os.args().contains("auto") }
-    let s = State.new("", W, H)
-    provide { ui.WindowHost, Mac } {
-        Mac.repeat_held_keys()
-        Mac.resize_live()
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
-        let host: u64 = 0
-        let cell: f32 = 0.0
-        while r.next(
-            mut s,
-            { s, sh => sh.window_with(ui.app.MAIN, "bleed", ui.app.WindowSpec {
+priv fn run(move s: State, auto: bool, drafts: str) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, Meta, Mac } {
+    let d = Drafts.new(drafts)
+    defer d.close()
+    if !auto && s.file.path.is_empty() && d.newest() is .Some(text) { s.load(File {}, text) }
+    Mac.repeat_held_keys()
+    Mac.resize_live()
+    Mac.quit_on_signals()
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let host: u64 = 0
+    let cell: f32 = 0.0
+    while r.next(
+        mut s,
+        { s, sh =>
+            // The menus are named after the title the window opens with.
+            sh.window_with(ui.app.MAIN, if host == 0 { "bleed" } else { s.title() }, ui.app.WindowSpec {
                 kind: .Standard { initial_size: ui.app.Size.new(W, H), min: .Some(ui.app.Size.new(320.0, 160.0)) }
                 motion: if s.ed.fx.still { .Reduced } else { .Full }
-            }) },
-            { _, s, v => s.draw(mut v) },
-            { mut s, move m, mut c => update(host, mut s, move m, mut c) },
-        ) {
-            let .Some(win) = r.window(ui.app.MAIN) else { continue }
-            if host == 0 {
-                host = r.window_handle(ui.app.MAIN)
-                let _ = r.with_window(ui.app.MAIN) { sh =>
-                    cell = sh.measure_text("MMMMMMMMMM", FONT_PT, ui.FACE_MONO, "") / 10.0
-                    let same = true
-                    for i in 0..FACES.len {
-                        let face = FACE_BOLD + i.to_u8()
-                        same = same && sh.font(face, FACES[i], 0) && (sh.measure_text("MMMMMMMMMM", FONT_PT, face, "") / 10.0 - cell).abs() < 0.001
+            })
+            sh.on_close(.Close)
+            sh.on_change { win => .Focus(win.focused) }
+            if s.file.disk.due() is .Some(at) { sh.at("write", at, .Due) }
+        },
+        { _, s, v => s.draw(mut v) },
+        { mut s, move m, mut c => update(host, mut s, mut d, move m, mut c) },
+    ) {
+        let .Some(win) = r.window(ui.app.MAIN) else { continue }
+        if host == 0 {
+            host = r.window_handle(ui.app.MAIN)
+            let _ = r.with_window(ui.app.MAIN) { sh =>
+                cell = sh.measure_text("MMMMMMMMMM", FONT_PT, ui.FACE_MONO, "") / 10.0
+                let same = true
+                for i in 0..FACES.len {
+                    let face = FACE_BOLD + i.to_u8()
+                    same = same && sh.font(face, FACES[i], 0) && (sh.measure_text("MMMMMMMMMM", FONT_PT, face, "") / 10.0 - cell).abs() < 0.001
+                }
+                s.faces = same
+                let _ = sh.set_cursor(.Text)
+            }
+            let _ = r.send(mut s, ui.app.MAIN, if auto { .Beat(0) } else { .Release }) { mut s, move m, mut c =>
+                c.focus(ui.key(NAME))
+                update(host, mut s, mut d, move m, mut c)
+            }
+        }
+        let still = Mac.reduce_motion() == 1
+        if win.w != s.w || win.h != s.h || cell != s.cell || still != s.ed.fx.still {
+            let _ = r.send(mut s, ui.app.MAIN, .Fit { w: win.w, h: win.h, cell, still }) { mut s, move m, mut _c => s.on(move m, std.perf.now_ns()) }
+        }
+        // `ui` only turns the input method on for its own fields. Without it the dead keys and
+        // the Option characters of a keyboard layout never arrive.
+        let _ = ui.WindowHost.set_ime_cursor(host, [s.ime()])
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, Mac, Meta } {
+        let s = State.new("", W, H)
+        match start(std.os.args()) {
+            .Help => { std.sys.Stdio.write_out(USAGE) ?? (); return 0 }
+            .Wrong => { std.sys.Stdio.write_err_bytes(USAGE) ?? (); return 2 }
+            .Auto => { provide { std.sys.MemFs } { run(s, true, "/drafts") } }
+            .Edit(path) => {
+                if !path.is_empty() {
+                    match try File.read(path) {
+                        .Ok((file, text)) => s.load(file, text)
+                        .Err(r) => { std.sys.Stdio.eprintln("bleed: $path: ${r.why}"); return 1 }
                     }
-                    s.faces = same
-                    let _ = sh.set_cursor(.Text)
                 }
-                let _ = r.send(mut s, ui.app.MAIN, if auto { .Beat(0) } else { .Release }) { mut s, move m, mut c =>
-                    c.focus(ui.key(NAME))
-                    update(host, mut s, move m, mut c)
-                }
+                run(s, false, "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/bleed/drafts")
             }
-            let still = Mac.reduce_motion() == 1
-            if win.w != s.w || win.h != s.h || cell != s.cell || still != s.ed.fx.still {
-                let _ = r.send(mut s, ui.app.MAIN, .Fit { w: win.w, h: win.h, cell, still }) { mut s, move m, mut _c => s.on(move m, std.perf.now_ns()) }
-            }
-            // `ui` only turns the input method on for its own fields. Without it the dead keys and
-            // the Option characters of a keyboard layout never arrive.
-            let _ = ui.WindowHost.set_ime_cursor(host, [s.ime()])
         }
     }
     0

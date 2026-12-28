@@ -1,0 +1,455 @@
+/// The open text and the disk: which file it belongs to, what has changed on either side, and what
+/// to do about it. A text without a file is kept as a draft, and so is one its file cannot take.
+namespace bleed
+
+extern service Meta {
+    /// Gives `to` the permissions, extended attributes and creation date of `from`.
+    fn copy(@ptr from: [u8], @ptr to: [u8]) = "bleed_copy_meta"
+    /// Takes the access list off `path`, which may forbid to delete it.
+    fn unlock(@ptr path: [u8]) = "bleed_unlock"
+}
+
+/// From the last edit to the write.
+const PAUSE: u64 = 1_000_000_000
+/// From the first edit to the write, for someone who types without a pause.
+const LONGEST: u64 = 10_000_000_000
+/// After this long without a move, a write cannot hold up a frame.
+const QUIET: u64 = 400_000_000
+const BOM: [u8; 3] = [0xef, 0xbb, 0xbf]
+
+/// How the text stands against the disk. `due` is when it will be written next. Without one, all
+/// of it is on the disk.
+@derive(Eq, Show)
+pub enum Disk {
+    /// There is no file.
+    Draft { due: Option<u64> }
+    Clean
+    Edited { due: u64 }
+    /// The file was changed by someone else, or deleted. It is left alone until the user saves.
+    Conflict { gone: bool, due: Option<u64> }
+    /// The last write did not work.
+    Failed { why: str, due: Option<u64> }
+}
+
+/// What became of the file since it was last read or written.
+@derive(Copy, Eq, Show)
+pub enum Found {
+    NoFile
+    /// Never written so far.
+    New
+    Same
+    Changed
+    Gone
+}
+
+/// Who wants text and disk to agree.
+@derive(Copy, Eq, Show)
+pub enum Why { Clock, User }
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Rest
+    /// Writes the file.
+    Write
+    /// Reads the file.
+    Load
+    /// Writes the draft.
+    Keep
+    /// Leaves the file alone and writes the draft.
+    Clash { gone: bool }
+}
+
+/// What tells two states of a file apart without reading it.
+@derive(Copy, Eq, Show)
+pub struct Stamp { dev: u64, inode: u64, len: u64, modified: std.time.Timestamp }
+
+pub struct File {
+    /// As the user gave it. Empty without a file.
+    pub path: str = ""
+    /// What the file held when it was last read or written.
+    base: Vec<u8> = []
+    stamp: Option<Stamp> = .None
+    /// What was at the path at the last look. A write replaces nothing else.
+    there: Option<Stamp> = .None
+    /// What was there when the window last told about a conflict, and when it did.
+    told: Option<Stamp> = .None
+    told_at: u64 = 0
+    /// Why the draft of a text in conflict could not be written.
+    unkept: str = ""
+    pub disk: Disk = .Draft { due: .None }
+}
+
+/// Why a file cannot be opened.
+pub struct Refused { pub why: str }
+
+/// Someone else was faster: what a write would replace is not what it was meant to replace.
+@derive(Copy)
+struct Raced {}
+
+pub fn Disk.due(d: Disk) -> Option<u64> {
+    match d {
+        .Clean => .None
+        .Edited(due) => .Some(due)
+        .Draft(due) => due
+        .Conflict { due, .. } | .Failed { due, .. } => due
+    }
+}
+
+/// The same state with something to write at `due`, or with nothing left to write.
+pub fn Disk.with_due(d: Disk, due: Option<u64>) -> Disk {
+    match d {
+        .Clean | .Edited(_) => if due is .Some(at) { .Edited(at) } else { .Clean }
+        .Draft(_) => .Draft(due)
+        .Conflict { gone, .. } => .Conflict { gone, due }
+        .Failed { why, .. } => .Failed { why: why.clone(), due }
+    }
+}
+
+/// What to do with a text that differs from what the file last held if `mine`. A user who asks has
+/// agreed to overwrite only what the window has already told about.
+pub fn Disk.act(d: Disk, found: Found, mine: bool, why: Why) -> Act {
+    let agreed = why is .User && d is .Conflict { .. }
+    match found {
+        .NoFile => if d.due() is .Some(_) { .Keep } else { .Rest }
+        .New => if mine || why is .User { .Write } else { .Rest }
+        .Same => if mine { .Write } else { .Rest }
+        .Changed => if agreed { .Write } else if mine { .Clash { gone: false } } else { .Load }
+        .Gone => if agreed { .Write } else { .Clash { gone: true } }
+    }
+}
+
+/// The text of a file: without a byte order mark, and with plain newlines.
+pub fn decode(bytes: [u8]) -> str fails { std.Malformed } {
+    let text = std.text.from_utf8_slice(if bytes.starts_with(BOM) { bytes[3..] } else { bytes })?
+    while text.contains("\r\n") { text = text.replace("\r\n", "\n") }
+    text
+}
+
+/// Where the newline that the bytes at `at` spell is, or `at` itself.
+priv fn newline(raw: [u8], at: u64) -> u64 {
+    let k = at
+    while k < raw.len() && raw[k] == '\r' { k += 1 }
+    if k < raw.len() && raw[k] == '\n' { k } else { at }
+}
+
+/// The bytes of `text` for a file that held `base`. Whatever is unchanged keeps its bytes, line
+/// endings included. New lines get the ending most lines of `base` have. A text that would not read
+/// the same again, because of a carriage return inside a line for one, is written as it is.
+pub fn encode(text: str, base: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    let head: u64 = if base.starts_with(BOM) { 3 } else { 0 }
+    let returns = base.count_byte('\r')
+    if head == 0 && returns == 0 { return bytes }
+    let from = head
+    let a: u64 = 0
+    while from < base.len() && a < bytes.len() {
+        let k = newline(base, from)
+        if base[k] != bytes[a] { break }
+        from = k + 1
+        a += 1
+    }
+    let to = base.len()
+    let b = bytes.len()
+    while to > from && b > a && base[to - 1] == bytes[b - 1] {
+        to -= 1
+        b -= 1
+        if base[to] == '\n' { while to > from && base[to - 1] == '\r' { to -= 1 } }
+    }
+    let ending = if returns * 2 > base.count_byte('\n') { "\r\n" } else { "\n" }
+    let out = std.bytes.Bytes.with_capacity(base.len() + bytes.len())
+    out.push_bytes(base[..from])
+    for c in bytes[a..b] { if c == '\n' { out.push_str(ending) } else { out.push_byte(c) } }
+    out.push_bytes(base[to..])
+    let raw = out.into_vec()
+    if (try decode(raw)) is .Ok(again) && again == text { raw } else { bytes }
+}
+
+priv fn Stamp.of(st: std.sys.Stat) -> Stamp { Stamp { dev: st.dev, inode: st.inode, len: st.len, modified: st.modified } }
+
+/// What is at `target`, or nothing.
+priv fn look(target: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(target)?) } catch { e => if e.kind is .NotFound | .NotDir { .None } else { fail e } }
+}
+
+priv fn stamp_at(target: str) -> Option<Stamp> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if look(target)? is .Some(st) { .Some(Stamp.of(st)) } else { .None }
+}
+
+/// Replaces the file at `target` in one step, so that a crash leaves the old bytes or the new ones.
+/// `old` is what the caller knows to be there. Anything else stays.
+priv fn put(target: str, bytes: [u8], mode: u32, old: Option<Stamp>) -> Stamp needs { std.sys.Fs, Meta } fails { std.sys.IoError, Raced } {
+    if stamp_at(target)? != old { fail Raced {} }
+    // A new file can take the place of one that must not be written. Opening it asks first.
+    if old is .Some(_) { std.sys.Fs.close(std.sys.Fs.open(target, .WriteOnly)?)? }
+    let next = std.sys.AtomicFile.create(target, if old is .Some(_) { 0o600 } else { mode })?
+    let place = next.temp_path()
+    if old is .Some(_) { Meta.copy("$target\0", "${place.display_safe()}\0") }
+    // Taken before the file is in place, a change by someone else after that is not mistaken for this one.
+    let (stat, now) = try { next.write_all(bytes)?; (std.sys.Fs.stat_os(place)?, stamp_at(target)?) } catch {
+        e => { Meta.unlock("${place.display_safe()}\0"); next.abort(); fail e }
+    }
+    if now != old { Meta.unlock("${place.display_safe()}\0"); next.abort(); fail Raced {} }
+    try { next.commit_with(.Some(.Ordered))? } catch { e => {
+        // An access list that kept the old file in place came along to the new one.
+        Meta.unlock("${place.display_safe()}\0")
+        std.sys.Fs.remove_os(place) ?? ()
+        fail e
+    } }
+    Stamp.of(stat)
+}
+
+/// Reads the file at `path`. One that does not exist yet reads as empty.
+pub fn File.read(path: str) -> (File, str) needs { std.sys.Fs } fails { Refused } {
+    try {
+        let target = std.sys.Fs.resolve(path)?
+        let .Some(stat) = look(target)? else {
+            let above = look(std.path.parent(target) ?? "/")?
+            if !(above is .Some(dir) && dir.kind is .Dir) { fail Refused { why: "Its folder does not exist" } }
+            return (File { path: path.clone(), disk: .Clean }, "")
+        }
+        if stat.kind is .Dir { fail Refused { why: "Is a folder" } }
+        if !(stat.kind is .File) { fail Refused { why: "Is not a file" } }
+        let base = std.sys.Fs.read(target)?
+        let text = decode(base)?
+        (File { path: path.clone(), base, stamp: .Some(Stamp.of(stat)), disk: .Clean }, text)
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refused { why: kind.message() }
+        std.Malformed { .. } => fail Refused { why: "Is not UTF-8 text" }
+        Refused { why } => fail Refused { why }
+    }
+}
+
+/// Compares the file with what it last held. `mine` is what would be written now.
+priv fn File.found(mut f: File, mine: Vec<u8>) -> Found needs { std.sys.Fs } {
+    if f.path.is_empty() { return .NoFile }
+    f.there = .None
+    try {
+        let target = std.sys.Fs.resolve(f.path)?
+        let .Some(stat) = look(target)? else { return if f.stamp is .None { .New } else { .Gone } }
+        let stamp = Stamp.of(stat)
+        f.there = .Some(stamp)
+        if f.stamp == .Some(stamp) { return .Same }
+        let bytes = std.sys.Fs.read(target)?
+        if bytes != f.base && bytes != mine { return .Changed }
+        f.base = bytes
+        f.stamp = .Some(stamp)
+        .Same
+    } catch { std.sys.IoError { .. } => .Changed }
+}
+
+/// Whether the user can have read what the window says about the file as it is now. A key that is
+/// held down never gets there, because each of its repeats starts the wait again.
+priv fn File.has_told(f: File, now: u64) -> bool { f.told == f.there && now >= f.told_at + PAUSE }
+
+priv fn File.write(mut f: File, move bytes: Vec<u8>) needs { std.sys.Fs, Meta } fails { std.sys.IoError, Raced } {
+    f.stamp = .Some(put(std.sys.Fs.resolve(f.path)?, bytes, 0o666, f.there)?)
+    f.base = bytes
+}
+
+/// The drafts folder and the draft this window holds. Its lock keeps other windows away from it.
+/// `stamp` is the draft as this window last read or wrote it.
+pub linear struct Drafts { dir: str, path: str = "", lock: Option<std.sys.Fs.Lock> = .None, stamp: Option<Stamp> = .None }
+
+pub fn Drafts.new(dir: str) -> Drafts { Drafts { dir: dir.clone() } }
+
+/// Lets go of the draft, which stays for a later window.
+pub fn Drafts.release(mut d: Drafts) needs { std.sys.Fs } {
+    if std.mem.replace(mut d.lock, .None) is .Some(lock) { lock.release() }
+}
+
+pub fn Drafts.close(move d: Drafts) needs { std.sys.Fs } {
+    d.release()
+    let Drafts { lock, .. } = move d
+    if move lock is .Some(l) { l.release() }
+}
+
+/// Whether the draft is on the disk as this window left it. The lock does not stop someone who
+/// opens the draft as a file, or tidies up the folder.
+priv fn Drafts.holds(d: Drafts) -> bool needs { std.sys.Fs } {
+    d.lock is .Some(_) && d.stamp is .Some(_) && (stamp_at(d.path) ?? .None) == d.stamp
+}
+
+/// Removes the draft, if there is one. What someone else made of it stays.
+priv fn Drafts.forget(mut d: Drafts) needs { std.sys.Fs } {
+    if d.lock is .None { return }
+    let there = stamp_at(d.path) ?? { d.release(); return }
+    if there is .Some(_) && there != d.stamp { d.release(); return }
+    // The draft goes before its lock file: who gets hold of a stale lock then finds no draft.
+    std.sys.Fs.remove(d.path) ?? ()
+    std.sys.Fs.remove(std.path.join(d.dir, ".${std.path.file_name(d.path) ?? ""}.lock")) ?? ()
+    d.release()
+}
+
+/// Takes the draft at `path` unless another window holds it.
+priv fn Drafts.take(mut d: Drafts, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.mem.replace(mut d.lock, std.sys.Fs.try_lock_path(path)?) is .Some(old) { old.release() }
+    d.path = path.clone()
+    d.stamp = .None
+    d.lock is .Some(_)
+}
+
+/// Writes the draft, as a new one if the last is not as this window left it. An empty one is removed.
+priv fn Drafts.keep(mut d: Drafts, text: str) needs { std.sys.Fs, std.sys.Clock, Meta } fails { std.sys.IoError } {
+    if text.is_empty() { d.forget(); return }
+    std.sys.Fs.make_dir_all(d.dir)?
+    // One that could not be written so far keeps its name.
+    if d.lock is .None || stamp_at(d.path)? != d.stamp {
+        d.forget()
+        let id = std.sys.Clock.wall().ns
+        while !d.take(std.path.join(d.dir, "$id.md"))? || look(d.path)? is .Some(_) { id += 1 }
+    }
+    try { d.stamp = .Some(put(d.path, text, 0o600, d.stamp)?) } catch {
+        Raced {} => d.keep(text)?
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+/// Takes the newest draft that no other window holds.
+pub fn Drafts.newest(mut d: Drafts) -> Option<str> needs { std.sys.Fs } {
+    let all: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(d.dir) ?? [] {
+        let path = std.path.join(d.dir, e.name)
+        if e.name.ends_with(".md") && (look(path) ?? .None) is .Some(st) { all.push((st.modified.ns, path)) }
+    }
+    all.sort()
+    while (try all.pop()).ok() is .Some((_, path)) {
+        if d.take(path) ?? false {
+            let (file, text) = File.read(path) ?? (File {}, "")
+            d.stamp = file.stamp
+            if !text.is_empty() { return .Some(text) }
+        }
+        d.release()
+    }
+    .None
+}
+
+/// Writes, reads or sets aside, whatever text and disk ask for by now. Tells whether all of the text
+/// is on the disk afterwards.
+pub fn State.sync(mut s: State, mut d: Drafts, why: Why, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Meta } {
+    let bytes = encode(s.ed.doc.text(), s.file.base)
+    let found = s.file.found(bytes)
+    // Asking again for what the window has not told about yet is no consent.
+    let early = why is .User && s.file.disk is .Conflict { .. } && !s.file.has_told(now)
+    let act = s.file.disk.act(found, bytes != s.file.base, if early { .Clock } else { why })
+    // A draft that someone removed or changed does not hold the text any more.
+    if !(s.file.disk is .Clean) && s.file.disk.due() is .None && !s.ed.doc.text().is_empty() && !d.holds() {
+        s.file.disk = s.file.disk.with_due(.Some(now))
+    }
+    if act is .Load {
+        match try File.read(s.file.path) {
+            .Ok((file, text)) => { s.reload(text, now); s.file = file }
+            .Err(_) => { act = .Clash { gone: false } }
+        }
+    }
+    match act {
+        .Write => {
+            try { s.file.write(bytes)?; s.file.disk = .Clean } catch {
+                std.sys.IoError { kind, .. } => { s.file.disk = .Failed { why: "Not saved: ${kind.message()}", due: .Some(now) } }
+                // Looks again, and finds what came in between.
+                Raced {} => return s.sync(mut d, .Clock, now)
+            }
+        }
+        .Clash(gone) => {
+            let due: Option<u64> = if s.file.disk is .Conflict { due, .. } { due } else { .Some(now) }
+            if early || !(s.file.disk is .Conflict { .. }) || s.file.told != s.file.there { s.file.told_at = now }
+            s.file.told = s.file.there
+            s.file.disk = .Conflict { gone, due }
+        }
+        .Rest => { if !(found is .NoFile) { s.file.disk = .Clean } }
+        .Load | .Keep => {}
+    }
+    if s.file.disk is .Clean { d.forget() }
+    if s.file.disk.due() is .None { return true }
+    s.unsaved = now
+    s.file.unkept = ""
+    match try d.keep(s.ed.doc.text()) {
+        .Ok(_) => { s.file.disk = if found is .NoFile { .Draft(.None) } else { s.file.disk.with_due(.None) } }
+        .Err(e) => {
+            let due: Option<u64> = .Some(now + PAUSE)
+            s.file.unkept = "Draft not saved: ${e.kind.message()}"
+            s.file.disk = if found is .NoFile { .Failed { why: "Draft not saved: ${e.kind.message()}", due } } else { s.file.disk.with_due(due) }
+        }
+    }
+    s.file.disk.due() is .None
+}
+
+/// Gives a text without a file the one at `path`, whatever that held before.
+pub fn State.save_as(mut s: State, mut d: Drafts, path: str) needs { std.sys.Fs, Meta } {
+    let file = File { path: path.clone(), disk: .Clean }
+    try {
+        // The panel has asked whether to replace what is there.
+        file.there = stamp_at(std.sys.Fs.resolve(path)?)?
+        file.write(std.bytes.of_str(s.ed.doc.text()))?
+        s.file = file
+        s.notice = ""
+        d.forget()
+    } catch {
+        std.sys.IoError { kind, .. } => { s.notice = "Not saved: ${kind.message()}" }
+        Raced {} => { s.notice = "Not saved: The file changed just now" }
+    }
+}
+
+/// Puts the file at `path` in place of the open text, which has to be on the disk already.
+pub fn State.open(mut s: State, mut d: Drafts, path: str) needs { std.sys.Fs } {
+    match try File.read(path) {
+        .Ok((file, text)) => { d.release(); s.load(file, text) }
+        .Err(r) => { s.notice = "Not opened: ${r.why}" }
+    }
+}
+
+/// Everything that has to do with the disk. Tells whether the window may close now.
+pub fn State.tend(mut s: State, mut d: Drafts, move msg: Msg, now: u64) -> bool needs { ui.desktop.Host, std.sys.Fs, std.sys.Clock, Meta } {
+    // The write takes a few milliseconds, which would show while something glides.
+    let rest = std.num.min(s.scroll.since + QUIET, s.unsaved + LONGEST)
+    if msg is .Due && now < rest {
+        s.file.disk = s.file.disk.with_due(.Some(rest))
+        return false
+    }
+    if msg is .Focus(focused) {
+        if focused == s.focused { return false }
+        s.focused = focused
+    }
+    // A letter that is still being composed is part of the text.
+    if msg is .Close && !s.ed.pending.is_empty() { s.apply(.Insert(s.ed.pending.clone()), now) }
+    // A panel may stay open for long, so this comes before it.
+    let safe = s.sync(mut d, if msg is .Save { .User } else { .Clock }, now)
+    if msg is .Save && s.file.path.is_empty() {
+        let name: Option<str> = .Some(suggested_name(s.ed.doc.text()))
+        if (ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: name }) ?? .None) is .Some(path) { s.save_as(mut d, path) }
+    }
+    if msg is .Open && safe && (ui.desktop.open_files(ui.desktop.OpenFileOptions {}) ?? .None) is .Some(paths) && !paths.is_empty() {
+        s.open(mut d, paths[0])
+    }
+    msg is .Close && safe
+}
+
+/// The one line the window shows, or nothing.
+pub fn State.message(s: State) -> str {
+    // A conflict is always told, because the next ⌘S counts as an answer to it.
+    if !s.notice.is_empty() && !(s.file.disk is .Conflict { .. }) { return s.notice.clone() }
+    let told = match s.file.disk {
+        .Conflict { gone, .. } if !s.file.unkept.is_empty() => "${if gone { "Deleted" } else { "Changed" }} on disk. ${s.file.unkept}"
+        .Conflict { gone, .. } => if gone { "Deleted on disk. ⌘S writes it again." } else { "Changed on disk. ⌘S overwrites it." }
+        .Failed { why, .. } => why.clone()
+        _ => ""
+    }
+    if s.notice.is_empty() { told } else { "$told ${s.notice}" }
+}
+
+pub fn State.title(s: State) -> str { std.path.file_name(s.file.path) ?? "Untitled" }
+
+/// A file name for `text`: its first heading, or else its first line.
+pub fn suggested_name(text: str) -> str {
+    let best = ""
+    for line in text.lines() {
+        let plain = ""
+        // Without the markup, and without what a file name cannot hold.
+        for s in marks(line, .None) { if !(s.look.ink is .Pale | .Accent) { plain.push(line[s.start..s.end]) } }
+        let name = plain.replace("/", "-").replace(":", "-").trim()
+        while name.starts_with(".") { name = name[1..].trim() }
+        if name.is_empty() { continue }
+        if best.is_empty() || zoom(line) > 1.0 { best = name[..name.floor_char_boundary(80)].trim() }
+        if zoom(line) > 1.0 { break }
+    }
+    "${if best.is_empty() { "Untitled" } else { best }}.md"
+}
