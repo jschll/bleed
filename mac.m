@@ -29,19 +29,21 @@ void bleed_quit_on_signals(void) {
     }
 }
 
+// Does not follow a link that is already there in place of the new file. One swapped in during the
+// calls, or a hard link, still gets through. It takes someone who may write to the folder.
 void bleed_copy_meta(const char *from, const char *to) {
     struct stat st;
-    copyfile(from, to, NULL, COPYFILE_METADATA);
-    if (stat(from, &st)) return;
+    copyfile(from, to, NULL, COPYFILE_METADATA | COPYFILE_NOFOLLOW);
+    if (lstat(from, &st)) return;
     // A file is never younger than its last change, so this sets the creation date too.
     struct timeval born = { st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec / 1000 };
-    utimes(to, (struct timeval[]){ born, born });
-    utimes(to, NULL);
+    lutimes(to, (struct timeval[]){ born, born });
+    lutimes(to, NULL);
 }
 
 void bleed_unlock(const char *path) {
     acl_t none = acl_init(0);
-    acl_set_file(path, ACL_TYPE_EXTENDED, none);
+    acl_set_link_np(path, ACL_TYPE_EXTENDED, none);
     acl_free(none);
 }
 
